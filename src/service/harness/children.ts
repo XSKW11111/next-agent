@@ -1,6 +1,9 @@
 import type { PoolClient } from "pg";
 import { z } from "zod";
-import { activity, canMessage, directory, assignmentFor, needsNewReviewer, requestFor, reserve, retire, settle } from "./child-directory";
+import {
+  activity, assignmentFor, canMessage, canRecontact, citedReviewer, directory,
+  needsNewReviewer, requestFor, reserve, retire, settle,
+} from "./child-directory";
 import { comparisonOrder, documentId, documents, parseArguments, readDocument, sourceFacts } from "./documents";
 import type { Extension, Observation } from "./extension";
 import { assignment, reservedCall, unsafeCallId, type RunState } from "./state";
@@ -85,11 +88,17 @@ function reviewWork(
   const available = ready.filter(
     (stage) => !assigned.some((request) => request.assignment === stage.id && request.outcome !== "failed"),
   );
-  const fresh = available.filter((stage) => needsNewReviewer(stage, agents));
+  const fresh = available.filter((stage) => needsNewReviewer(stage, agents, state));
   const targets = ready.flatMap((stage) =>
     agents.filter((agent) => canMessage(stage, agent, assigned, state)).map((agent) => ({ stage, agent })),
   );
   const reviewed = new Set(agents.filter((agent) => agent.priorReview).map((agent) => agent.document));
+  const unavailableSources = documentId.options.flatMap((document) => {
+    const childId = citedReviewer(state, document);
+    if (!childId || agents.some((agent) => agent.childId === childId && agent.priorReview)) return [];
+    return [{ childId, document }];
+  });
+  for (const source of unavailableSources) reviewed.add(source.document);
   const readable = state.plan?.stages.some((stage) => stage.document)
     ? available.flatMap((stage) => {
         const record = documentId.safeParse(stage.document);
@@ -109,7 +118,13 @@ function reviewWork(
     })),
   ];
   const pending = assigned.filter((request) => !request.outcome);
-  return { fresh, targets, readable, readyActions, pending };
+  return { fresh, targets, readable, readyActions, pending, unavailableSources };
+}
+
+function unavailableReviewer(document: string) {
+  return "The cited reviewer for " + document + " is unavailable. For same-reviewer requests, report the gap. " +
+    "If the stage is already open, use update_plan with action partial, evidence [] and a gap. " +
+    "Use freshReviewer only for an explicitly requested independent review.";
 }
 
 function followUpPlan(document: z.infer<typeof documentId>) {
@@ -165,8 +180,8 @@ export const children: Extension = {
     if (lease.root_id !== lease.session_id) return childScope(db, lease);
     const agents = await directory(db, lease);
     const requests = await activity(db, lease);
-    const { fresh, targets, readable, readyActions, pending } = reviewWork(state, requests, agents);
-    const scoped = state.plan?.stages.some((stage) => stage.document) || agents.some((agent) => agent.priorReview);
+    const { fresh, targets, readable, readyActions, pending, unavailableSources } = reviewWork(state, requests, agents);
+    const scoped = state.plan?.stages.some((stage) => stage.document) || readable.length < documentId.options.length;
     const tools = scoped ? [] : [...documents.tools];
     if (scoped && readable.length) {
       tools.push(
@@ -203,7 +218,8 @@ export const children: Extension = {
     const resolutions = reviewCompletions(state);
     const references = state.plan ? citedRecords(state) : new Set(state.previousCitations);
     const facts = sourceFacts(references);
-    const returning = agents.filter((agent) => agent.phase !== "active" && agent.priorReview);
+    const reusable = agents.filter((agent) => agent.priorReview && canRecontact(state, agent));
+    const returning = reusable.filter((agent) => agent.phase !== "active");
     const reviewedDocuments = new Set(returning.map((agent) => agent.document));
     if (agents.length) tools.push(closeTool);
     return {
@@ -211,11 +227,21 @@ export const children: Extension = {
       explainUnavailable(call) {
         const input = parseArguments(call.arguments);
         if (call.name === "read_document") return readRefusal(state, input, readyActions);
-        if (call.name !== "send_message" || state.plan) return;
+        if (call.name !== "send_message") return;
         const target = reviewerTarget.safeParse(input);
         if (!target.success) return;
+        const known = agents.find((agent) => agent.childId === target.data.childId);
+        const missing = unavailableSources.find((source) =>
+          source.childId === target.data.childId || source.document === known?.document,
+        );
+        if (missing) return JSON.stringify({ error: unavailableReviewer(missing.document) });
+        if (state.plan) return;
         const reviewer = returning.find((agent) => agent.childId === target.data.childId);
-        if (!reviewer) return;
+        if (!reviewer) {
+          if (known?.priorReview && !canRecontact(state, known))
+            return JSON.stringify({ error: "Use the latest cited reviewer for this record. No message was sent." });
+          return;
+        }
         return JSON.stringify({
           error: "No plan exists and no message was sent. Call update_plan alone with these arguments. Wait for acceptance before sending the reviewer a message.",
           expectedArguments: followUpPlan(reviewer.document),
@@ -251,7 +277,8 @@ export const children: Extension = {
               ),
             ]
           : []),
-        ...(agents.some((agent) => agent.priorReview)
+        ...unavailableSources.map((source) => unavailableReviewer(source.document)),
+        ...(reusable.length
           ? ["Only after plan acceptance use send_message with the matching childId, stageId and message. Request a new reviewer only for explicit independent work. For a separate direct review create a stage with assignee parent."]
           : []),
         ...(resolutions.length

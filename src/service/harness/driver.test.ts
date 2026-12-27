@@ -5,6 +5,7 @@ import { z } from "zod";
 import { reserveChild } from "./budget";
 import { transaction, admit, createSession, events, claim } from "./store";
 import { runStep } from "./driver";
+import { drainInputs } from "./context";
 import { runSchema } from "./state";
 import { applyPlan } from "./plan";
 import type { Runtime } from "./extension";
@@ -12,7 +13,7 @@ import type { ModelToolCall, ModelRequest } from "./contracts";
 import { duplicatePlan, interruptedSearch } from "./baseline";
 import { withApprovals } from "./approvals";
 import { children } from "./children";
-import { closeSession } from "./child-directory";
+import { closeSession, retire } from "./child-directory";
 import { documents } from "./documents";
 import { comparePrompt, recordedReview, summaryPrompt } from "./recorded-review";
 
@@ -188,6 +189,63 @@ describe.skipIf(!connectionString)("step recovery", () => {
     expect(requests[0]?.messages[0]?.content).toContain(JSON.stringify(result.expectedArguments));
     expect(applyPlan(runSchema.parse({}), result.expectedArguments)).toHaveProperty("accepted", true);
     expect((await pool.query("select from agent_requests where root_id=$1", [sessionId])).rowCount).toBe(1);
+  });
+
+  it("suggests only the cited handle and explains when that reviewer is closed", async ({ onTestFinished }) => {
+    const { sessionId } = await start(comparePrompt);
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    const agent: Runtime = {
+      ...documents, extension: withApprovals(children),
+      async decide(request) {
+        const decision = recordedReview(request);
+        if (!decision) throw Error("Unexpected review");
+        return decision;
+      },
+    };
+    const enqueue = (text: string) => admit(pool, owner, {
+      sessionId, lane: "next-turn", requestId: crypto.randomUUID(), text,
+    });
+    await drain(agent);
+    await enqueue(comparePrompt);
+    await drain(agent);
+    const rows = await pool.query(
+      `select r.child_id from agent_requests r join agent_turns t on t.id=r.parent_turn
+       where r.root_id=$1 and r.outcome='completed' order by t.position`, [sessionId],
+    );
+    const [earlier, latest] = z.tuple([z.uuid(), z.uuid()]).parse(rows.rows.map((row) => row.child_id));
+    await enqueue("Ask the reviewer to confirm their citation");
+    const lease = await claim(pool);
+    if (!lease) throw Error("No follow-up");
+    const state = runSchema.parse({});
+    await transaction(pool, (db) => drainInputs(db, lease, state, agent));
+    const prepare = () => transaction(pool, (db) => children.prepare(db, lease, state));
+    const attempt = (childId: string) => ({
+      id: "early", name: "send_message", arguments: JSON.stringify({ childId }),
+    });
+    const both = await prepare();
+    expect(both.explainUnavailable?.(attempt(latest))).toContain("expectedArguments");
+    expect(both.explainUnavailable?.(attempt(earlier))).not.toContain("expectedArguments");
+    await transaction(pool, (db) => retire(db, sessionId, latest));
+    const closed = await prepare();
+    expect(closed.instructions).not.toContain("Example update_plan arguments for a repeat review of B");
+    expect(closed.instructions).toContain("cited reviewer for B is unavailable");
+    for (const childId of [earlier, latest]) {
+      const denial = closed.explainUnavailable?.(attempt(childId));
+      expect(denial).toContain("unavailable");
+      expect(denial).not.toContain("expectedArguments");
+    }
+    const stage = { id: "B", document: "B", assignee: "reviewer", description: "Check B", criteria: ["source"], dependsOn: [] };
+    expect(applyPlan(state, { action: "create", goal: "Check B", stages: [stage] })).toHaveProperty("accepted", true);
+    await transaction(pool, (db) => retire(db, sessionId, earlier));
+    const noReviewers = await prepare();
+    expect(noReviewers.tools.map((tool) => tool.name)).toEqual([]);
+    expect(noReviewers.instructions).toContain("partial");
+    expect(applyPlan(state, {
+      action: "revise", revision: 1, goal: "Check B", stages: [{ ...stage, freshReviewer: true }],
+    })).toHaveProperty("accepted", true);
+    expect((await prepare()).tools.map((tool) => tool.name)).toEqual(["run_agent"]);
   });
 
   it("prioritizes a hidden read's actual prerequisite over another independent reviewer", async ({ onTestFinished }) => {

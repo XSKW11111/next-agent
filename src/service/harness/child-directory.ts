@@ -63,13 +63,18 @@ export async function activity(db: PoolClient, lease: Lease) {
 
 const source = z.object({ kind: z.literal("review.source"), document: documentId, childId: z.uuid() });
 
-function citedReviewer(state: RunState, document: string) {
+export function citedReviewer(state: RunState, document: string) {
   for (let index = state.turnStart - 1; index >= 0; index--) {
     const message = state.history[index];
     if (message?.role !== "runtime") continue;
     const receipt = source.safeParse(parseArguments(message.content));
     if (receipt.success && receipt.data.document === document) return receipt.data.childId;
   }
+}
+
+export function canRecontact(state: RunState, agent: z.infer<typeof entry>) {
+  const cited = citedReviewer(state, agent.document);
+  return !cited || (agent.priorReview && agent.childId === cited);
 }
 
 export function canMessage(
@@ -80,11 +85,7 @@ export function canMessage(
 ) {
   if (stage.assignee === "parent" || stage.document !== agent.document) return false;
   const existing = assigned.filter((request) => request.assignment === stage.id && request.outcome !== "failed");
-  if (!existing.length) {
-    if (stage.freshReviewer) return false;
-    const cited = citedReviewer(state, agent.document);
-    return !cited || (agent.priorReview && agent.childId === cited);
-  }
+  if (!existing.length) return !stage.freshReviewer && canRecontact(state, agent);
   if (!existing.some((request) => request.childId === agent.childId)) return false;
   for (let i = state.history.length - 1; i >= state.turnStart; i--) {
     const message = state.history[i];
@@ -98,9 +99,12 @@ export function canMessage(
 export function needsNewReviewer(
   stage: Plan["stages"][number],
   agents: Awaited<ReturnType<typeof directory>>,
+  state: RunState,
 ) {
-  if (stage.assignee === "parent") return false;
-  return stage.freshReviewer || !agents.some((agent) => agent.priorReview && agent.document === stage.document);
+  if (stage.assignee === "parent" || !stage.document) return false;
+  if (stage.freshReviewer) return true;
+  return !citedReviewer(state, stage.document) &&
+    !agents.some((agent) => agent.priorReview && agent.document === stage.document);
 }
 
 export async function assignmentFor(db: PoolClient, lease: Lease) {
@@ -151,7 +155,7 @@ export async function reserve(
   )
     return undefined;
   if ("document" in input) {
-    if (!needsNewReviewer(stage, await directory(db, lease))) return undefined;
+    if (!needsNewReviewer(stage, await directory(db, lease), state)) return undefined;
     const grants = state.delegations.filter((grant) => grant.active && grant.stageId === stage.id);
     if (grants.length) {
       const assigned = await db.query(
