@@ -5,6 +5,8 @@ import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { withApprovals, decideApproval, recoverApproval } from "./approvals";
 import { runStep } from "./driver";
+import { documents } from "./documents";
+import { children } from "./children";
 import { admit, createSession, events } from "./store";
 import { closeSession } from "./child-directory";
 import { approvalCard } from "../../domain/approval";
@@ -43,21 +45,21 @@ async function drain(runtime = worker()) {
   throw Error("Expected idle worker");
 }
 
-async function start() {
+async function start(text = handoffPrompt) {
   const sessionId = crypto.randomUUID();
   await createSession(pool, sessionId, owner);
   const receipt = await admit(pool, owner, {
     sessionId,
     requestId: crypto.randomUUID(),
     lane: "next-turn",
-    text: handoffPrompt,
+    text,
   });
   if ("error" in receipt) throw Error(receipt.error);
   return sessionId;
 }
 
-async function propose() {
-  const sessionId = await start();
+async function propose(text = handoffPrompt) {
+  const sessionId = await start(text);
   await drain();
   const event = (await events(pool, owner, sessionId, 0))?.find((row) => row.kind === "approval");
   if (!event) throw Error("Missing approval");
@@ -159,6 +161,174 @@ describe.skipIf(!connectionString)("synthetic approval recovery", () => {
       ).rows,
     ).toEqual([{ outcome: null }, { outcome: "confirmed" }]);
     expect((await events(pool, owner, sessionId, 0))?.at(-1)?.kind).toBe("completed");
+  });
+
+  it("publishes the verified outcome while preserving the model's false pending claim in the journal", async () => {
+    const { sessionId, card } = await propose();
+    expect(await decideApproval(pool, owner, sessionId, { ...card, decision: "approve" })).toBe(true);
+    const content = [
+      "The support handoff for **DEMO-1** has been simulated.",
+      "",
+      "**Outcome:**",
+      "*   **Refund Amount:** $12.00 (1,200 cents)",
+      "*   **Operation ID:** `" + card.operationId + "`",
+      "*   **Status:** Pending human review (superseded by the handoff result)",
+      "",
+      "The system is now awaiting the human decision to finalize the transaction.",
+    ].join("\n");
+    await drain({
+      ...worker(),
+      decide: async () => ({ message: { role: "assistant", content, toolCalls: [] } }),
+    });
+    const final = (await events(pool, owner, sessionId, 0))?.at(-1);
+    expect(final).toMatchObject({ kind: "completed", text: "Synthetic handoff: confirmed." });
+    const saved = await pool.query(
+      `select state->'journal'->-1->'message'->>'content' as proposal,
+              state->'history'->-1->>'content' as published from agent_turns where id=$1`,
+      [card.turnId],
+    );
+    expect(saved.rows).toEqual([{ proposal: content, published: "Synthetic handoff: confirmed." }]);
+  });
+
+  it.each([
+    ["Two plus two is four. The handoff was confirmed.", "Two plus two is four."],
+    ["Two plus two is four. Status: awaiting approval.", "Two plus two is four."],
+    ["Two plus two is four.", "Two plus two is four."],
+    ["Outcome: four. Status: pending approval.", "Outcome: four."],
+    ["Two plus two is four. Atlas is pending review.", "Two plus two is four. Atlas is pending review."],
+    [
+      "The support handoff for **DEMO-1** has been simulated with a **$12.00 (1200 cents)** refund.\n\n" +
+        "**Outcome:** Confirmed (Operation ID: `8be097b3-f17e-4d85-b311-645dfb438b17`)\n\n" +
+        "And to answer your math question: **Two plus two is four.**",
+      "And to answer your math question: **Two plus two is four.**",
+    ],
+  ])("retains the independent answer in a single request for %s", async (content, answer) => {
+    const { sessionId, card } = await propose(handoffPrompt + " Also tell me what two plus two is.");
+    expect(await decideApproval(pool, owner, sessionId, { ...card, decision: "approve" })).toBe(true);
+    await drain({
+      ...worker(),
+      decide: async () => ({ message: { role: "assistant", content, toolCalls: [] } }),
+    });
+    expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe(
+      "Synthetic handoff: confirmed.\n\n" + answer,
+    );
+  });
+
+  it.each([
+    "Two plus two is four.\n**Status:** Pending human review",
+    "Status: awaiting approval. Two plus two is four.",
+  ])("retains a separate answer after steering for %s", async (content) => {
+    const { sessionId, card } = await propose();
+    expect(await decideApproval(pool, owner, sessionId, { ...card, decision: "approve" })).toBe(true);
+    await admit(pool, owner, {
+      sessionId,
+      lane: "next-step",
+      targetTurnId: card.turnId,
+      requestId: crypto.randomUUID(),
+      text: "Also tell me what two plus two is.",
+    });
+    await drain({
+      ...worker(),
+      decide: async () => ({
+        message: { role: "assistant", content, toolCalls: [] },
+      }),
+    });
+    expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe(
+      "Synthetic handoff: confirmed.\n\nTwo plus two is four.",
+    );
+  });
+
+  it.each([
+    ["The handoff is pending. Atlas delivered in 12 days (A §1).", "Atlas delivered in 12 days (A §1)."],
+    [
+      "Atlas delivered in 12 days (A §1) and the handoff is pending.",
+      "A §1. Pilot Atlas delivered in 12 days, cost $420 and required two reviewers.",
+    ],
+  ])("retains evidence and unrelated review status for %s", async (proposal, answer) => {
+    const { sessionId, card } = await propose();
+    expect(await decideApproval(pool, owner, sessionId, { ...card, decision: "approve" })).toBe(true);
+    await admit(pool, owner, {
+      sessionId,
+      lane: "next-step",
+      targetTurnId: card.turnId,
+      requestId: crypto.randomUUID(),
+      text: "Also report the delivery time for A and label the review status.",
+    });
+    await drain({
+      ...documents,
+      extension: withApprovals(children),
+      decide: async ({ messages }) => {
+        if (messages.at(-1)?.role !== "tool")
+          return {
+            message: {
+              role: "assistant",
+              content: "",
+              toolCalls: [{ id: "read", name: "read_document", arguments: '{"document":"A"}' }],
+            },
+          };
+        expect(messages.at(-1)?.content).toContain("Atlas delivered in 12 days");
+        return {
+          message: {
+            role: "assistant",
+            content: proposal + "\nStatus: review complete.",
+            toolCalls: [],
+          },
+        };
+      },
+    });
+    expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe(
+      "Synthetic handoff: confirmed.\n\n" + answer + "\nStatus: review complete.",
+    );
+  });
+
+  it("does not attach a consumed receipt to a replacement goal", async () => {
+    const { sessionId, card } = await propose();
+    expect(await decideApproval(pool, owner, sessionId, { ...card, decision: "approve" })).toBe(true);
+    await recoverApproval(pool);
+    await runStep(pool, worker());
+    await admit(pool, owner, {
+      sessionId,
+      lane: "next-step",
+      targetTurnId: card.turnId,
+      requestId: crypto.randomUUID(),
+      changeGoal: true,
+      text: "Only say hello.",
+    });
+    await drain({
+      ...worker(),
+      decide: async () => ({ message: { role: "assistant", content: "Hello.", toolCalls: [] } }),
+    });
+    expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe("Hello.");
+  });
+
+  it("rejects another handoff call in the same turn after confirmation", async () => {
+    const { sessionId, card } = await propose();
+    expect(await decideApproval(pool, owner, sessionId, { ...card, decision: "approve" })).toBe(true);
+    const runtime = worker();
+    runtime.decide = async ({ messages }) => {
+      const last = messages.at(-1);
+      if (last?.role === "runtime") {
+        expect(JSON.parse(last.content)).toEqual({ ...card, kind: "handoff.result", outcome: "confirmed" });
+        return {
+          message: {
+            role: "assistant",
+            content: "",
+            toolCalls: [{ id: "repeat", name: "request_handoff", arguments: JSON.stringify(details) }],
+          },
+        };
+      }
+      expect(last).toEqual({
+        role: "tool",
+        toolCallId: "repeat",
+        content: "This demo order already has a dispatched handoff. Review the prior decision.",
+      });
+      return { message: { role: "assistant", content: "Done", toolCalls: [] } };
+    };
+    await drain(runtime);
+    const timeline = await events(pool, owner, sessionId, 0);
+    expect(timeline?.at(-1)).toMatchObject({ kind: "completed", text: "Synthetic handoff: confirmed." });
+    expect(timeline?.filter((event) => event.kind === "approval")).toHaveLength(1);
+    expect(timeline?.filter((event) => event.kind === "dispatch")).toHaveLength(1);
   });
 
   it("restarts with a committed dispatch and answers a same-goal correction from the receipt", async () => {
