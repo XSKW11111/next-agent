@@ -1,6 +1,8 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { withApprovals, decideApproval, recoverApproval } from "./approvals";
 import { runStep } from "./driver";
 import { admit, createSession, events } from "./store";
@@ -41,7 +43,7 @@ async function drain() {
   throw Error("Expected idle worker");
 }
 
-async function propose() {
+async function start() {
   const sessionId = crypto.randomUUID();
   await createSession(pool, sessionId, owner);
   const receipt = await admit(pool, owner, {
@@ -51,10 +53,45 @@ async function propose() {
     text: handoffPrompt,
   });
   if ("error" in receipt) throw Error(receipt.error);
+  return sessionId;
+}
+
+async function propose() {
+  const sessionId = await start();
   await drain();
   const event = (await events(pool, owner, sessionId, 0))?.find((row) => row.kind === "approval");
   if (!event) throw Error("Missing approval");
   return { sessionId, card: approvalCard.parse(JSON.parse(event.text)) };
+}
+
+async function runWorkerUntil(sessionId: string, kind: "approval" | "completed") {
+  if (!connectionString) throw Error("Missing private test database");
+  const url = new URL(connectionString);
+  url.searchParams.set("options", "-c search_path=" + schema);
+  const child = spawn(process.execPath, ["--import", "tsx", "scripts/agent-worker.ts"], {
+    env: {
+      NODE_ENV: "test",
+      PATH: process.env.PATH,
+      AGENT_PROFILE: "recorded",
+      AGENT_DATABASE_URL: url.href,
+    },
+    stdio: "ignore",
+  });
+  const stopped = once(child, "exit");
+  try {
+    return await vi.waitFor(
+      async () => {
+        if (child.exitCode !== null) throw Error("Recorded worker exited prematurely");
+        const row = (await events(pool, owner, sessionId, 0))?.find((entry) => entry.kind === kind);
+        if (!row) throw Error("Missing worker event " + kind);
+        return row;
+      },
+      { timeout: 8000, interval: 50 },
+    );
+  } finally {
+    child.kill("SIGKILL");
+    await stopped;
+  }
 }
 
 describe.skipIf(!connectionString)("synthetic approval recovery", () => {
@@ -122,6 +159,91 @@ describe.skipIf(!connectionString)("synthetic approval recovery", () => {
       ).rows,
     ).toEqual([{ outcome: null }, { outcome: "confirmed" }]);
     expect((await events(pool, owner, sessionId, 0))?.at(-1)?.kind).toBe("completed");
+  });
+
+  it("restarts with a committed dispatch and answers a same-goal correction from the receipt", async () => {
+    const sessionId = await start();
+    const event = await runWorkerUntil(sessionId, "approval");
+    const card = approvalCard.parse(JSON.parse(event.text));
+    expect(await decideApproval(pool, owner, sessionId, { ...card, decision: "approve" })).toBe(true);
+    const question = "Did it go through?";
+    const receipt = await admit(pool, owner, {
+      sessionId,
+      requestId: crypto.randomUUID(),
+      lane: "next-step",
+      targetTurnId: card.turnId,
+      text: question,
+    });
+    expect(receipt).toEqual({ turnId: card.turnId, seq: 2 });
+    const final = await runWorkerUntil(sessionId, "completed");
+    expect(
+      (
+        await pool.query(
+          "select payload->>'kind' as kind,payload->>'outcome' as outcome from agent_inbox where turn_id=$1 order by seq",
+          [card.turnId],
+        )
+      ).rows,
+    ).toEqual([
+      { kind: "user", outcome: null },
+      { kind: "user", outcome: null },
+      { kind: "handoff.result", outcome: "confirmed" },
+    ]);
+    expect(final.text).toBe("Synthetic handoff: confirmed.");
+    expect(
+      (await pool.query("select from agent_synthetic_receipts where operation_id=$1", [card.operationId]))
+        .rowCount,
+    ).toBe(1);
+  }, 20000);
+
+  it("keeps an early steering wake-up from finishing before a backlogged receipt", async () => {
+    const { sessionId, card } = await propose();
+    expect(await decideApproval(pool, owner, sessionId, { ...card, decision: "approve" })).toBe(true);
+    await admit(pool, owner, {
+      sessionId,
+      lane: "next-step",
+      targetTurnId: card.turnId,
+      requestId: crypto.randomUUID(),
+      text: "Did it go through?",
+    });
+    const runtime = worker();
+    runtime.extension = { ...withApprovals(), sweep: async () => {} };
+    for (let step = 0; step < 8; step++) if (!(await runStep(pool, runtime))) break;
+    expect(
+      (await pool.query("select status,waiting_for from agent_turns where id=$1", [card.turnId])).rows,
+    ).toEqual([{ status: "waiting", waiting_for: card.operationId }]);
+    await drain();
+    const completed = (await events(pool, owner, sessionId, 0))?.filter((row) => row.kind === "completed");
+    expect(completed?.map((event) => event.text)).toEqual(["Synthetic handoff: confirmed."]);
+  });
+
+  it("records an obsolete dispatch without waking a replacement goal or closed session", async () => {
+    for (const changed of ["replacement", "closure"]) {
+      const { sessionId, card } = await propose();
+      expect(await decideApproval(pool, owner, sessionId, { ...card, decision: "approve" })).toBe(true);
+      if (changed === "closure") await closeSession(pool, owner, sessionId);
+      else
+        await admit(pool, owner, {
+          sessionId,
+          lane: "next-step",
+          targetTurnId: card.turnId,
+          changeGoal: true,
+          requestId: crypto.randomUUID(),
+          text: "Different task",
+        });
+      await recoverApproval(pool);
+      expect(
+        (await pool.query("select phase from agent_approvals where operation_id=$1", [card.operationId]))
+          .rows,
+      ).toEqual([{ phase: "confirmed" }]);
+      expect(
+        (
+          await pool.query("select from agent_inbox where turn_id=$1 and payload->>'kind'='handoff.result'", [
+            card.turnId,
+          ])
+        ).rowCount,
+      ).toBe(0);
+      await drain();
+    }
   });
 
   it("requires a fresh approval after expiry or replacement and fences closure", async () => {

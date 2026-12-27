@@ -66,6 +66,7 @@ const pending = z.object({
   checkpoint: z.unknown(),
   phase: z.enum(["pending", "dispatched"]),
   fresh: z.boolean(),
+  addressed: z.boolean(),
   expired: z.boolean(),
 });
 
@@ -74,6 +75,8 @@ async function load(db: PoolClient, sessionId: string, operationId: string) {
     `select a.details as card,a.checkpoint,a.phase,
       t.status='waiting' and t.waiting_for=a.operation_id::text and t.goal_version=a.goal_version
       and t.input_seq=a.input_seq and t.session_id=a.session_id as fresh,
+      t.status in ('ready','running','waiting') and t.goal_version=a.goal_version
+      and t.session_id=a.session_id as addressed,
       a.expires_at<=clock_timestamp() as expired
     from agent_approvals a join agent_turns t on t.id=a.turn_id
     where a.session_id=$1 and a.operation_id=$2 and a.phase in ('pending','dispatched') for update of a`,
@@ -93,7 +96,9 @@ async function settle(db: PoolClient, sessionId: string, request: z.infer<typeof
     graph.snapshot,
   ]);
   await publish(db, sessionId, card.turnId, "resolution", JSON.stringify(result));
-  if (request.fresh) {
+  // Steering invalidates an unspent decision. After dispatch, the receipt
+  // belongs to the active turn and goal even when its input cursor advances.
+  if (request.phase === "dispatched" ? request.addressed : request.fresh) {
     const delivered = await deliver(db, sessionId, card.turnId, card.operationId, {
       kind: "handoff.result",
       ...result,
@@ -219,6 +224,23 @@ export function withApprovals(base?: Extension): Extension {
       return { role: "runtime", content: JSON.stringify(event) };
     },
     async finish(db, lease, state, effect) {
+      // sweep() may reconcile another family's earlier receipt first. A
+      // steering wake-up cannot close this turn before its own receipt arrives.
+      if (
+        effect.kind === "finish" &&
+        lease.session_id === lease.root_id &&
+        state.journal.some((batch) => batch.operations.some((operation) => operation.call.name === tool.name))
+      ) {
+        const outstanding = await db.query(
+          `select operation_id from agent_approvals
+           where turn_id=$1 and goal_version=$2 and phase='dispatched'`,
+          [lease.id, lease.goal_version],
+        );
+        if (outstanding.rowCount) {
+          const { operation_id } = z.object({ operation_id: z.uuid() }).parse(outstanding.rows[0]);
+          return { kind: "park", requestId: operation_id };
+        }
+      }
       return base?.finish(db, lease, state, effect) ?? effect;
     },
   };

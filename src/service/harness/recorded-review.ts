@@ -61,12 +61,14 @@ export function recordedReview({ messages: all, turnStart = 1 }: ModelRequest): 
         "No prior comparison.",
     );
   }
-  if (latest === handoffPrompt) {
-    if (messages.at(-1)?.role === "user")
+  if (latest === handoffPrompt || (users[0]?.content === handoffPrompt && latest === "Did it go through?")) {
+    if (latest === handoffPrompt && messages.at(-1)?.role === "user")
       return action("demo-handoff", "request_handoff", { order: "DEMO-1", refundCents: 1200 });
     const result = z
       .object({ kind: z.literal("handoff.result"), outcome: z.string() })
-      .safeParse(parseArguments(messages.at(-1)?.content ?? ""));
+      .safeParse(
+        parseArguments(messages.filter((message) => message.role === "runtime").at(-1)?.content ?? ""),
+      );
     return answer(
       result.success ? "Synthetic handoff: " + result.data.outcome + "." : "No handoff was confirmed.",
     );
