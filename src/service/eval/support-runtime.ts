@@ -38,23 +38,10 @@ const tools = [
   ),
 ];
 
-function customerRequest(state: RunState) {
-  return (
-    state.history
-      .slice(state.turnStart)
-      .filter((message) => message.role === "user")
-      .at(-1)?.content ?? ""
-  );
-}
-
-function claimForCustomer(args: unknown, state: RunState) {
+function sessionClaim(args: unknown) {
   const claim = claimArgs.safeParse(args);
-  if (!claim.success || claim.data.email === undefined) return args;
-  const email = claim.data.email.trim().toLowerCase();
-  const words = customerRequest(state).toLowerCase().split(/[\s,;:<>()"!?]+/);
-  if (z.email().safeParse(email).success && words.some((word) => word.replace(/\.$/, "") === email))
-    return { request: claim.data.request, email };
-  return { request: claim.data.request };
+  // ADR 0004 gives a session one code per local day, regardless of the address in a later turn.
+  return claim.success ? { request: claim.data.request } : args;
 }
 
 function replyInstructions(payload: SupportReceipt) {
@@ -69,7 +56,11 @@ function replyInstructions(payload: SupportReceipt) {
 function supportResults(state: RunState) {
   const payloads: SupportReceipt[] = [];
   const missing = new Set<string>();
-  const user = customerRequest(state);
+  const user =
+    state.history
+      .slice(state.turnStart)
+      .filter((message) => message.role === "user")
+      .at(-1)?.content ?? "";
   if (/\borders?\b/i.test(user) && /@/.test(user)) missing.add("lookup_order");
   if (/\bclaim\b/i.test(user) && /early risers/i.test(user)) missing.add("claim_early_risers");
   if (/\bperson\b/i.test(user) && /@/.test(user)) missing.add("capture_handoff");
@@ -104,13 +95,13 @@ export function supportRuntime(decide: Decide, execute: ReturnType<typeof suppor
         const { payloads } = supportResults(state);
         return { tools, instructions: payloads.map(replyInstructions).filter(Boolean).join("\n") };
       },
-      async intercept(_, lease, state, { call, operationId }) {
+      async intercept(_, lease, _state, { call, operationId }) {
         // These fixture tools use only in-process stores. Complete inside the fenced
         // dispatch transaction to keep simulated effects out of the read retry path.
         const args: unknown = JSON.parse(call.arguments);
         const result = await execute(
           call.name,
-          call.name === "claim_early_risers" ? claimForCustomer(args, state) : args,
+          call.name === "claim_early_risers" ? sessionClaim(args) : args,
           lease.id,
           operationId,
         );

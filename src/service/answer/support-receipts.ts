@@ -78,9 +78,24 @@ function isAction(receipt: SupportReceipt) {
     receipt.kind === "promotion_ineligible";
 }
 
+function restoreOrderLabels(draft: string, receipts: readonly SupportReceipt[]) {
+  const orders = receipts.flatMap((row) => row.kind === "orders_found" ? row.orders : []);
+  if (!orders.length) return draft;
+  return draft.split(/(?<=[.!?])\s+/).map((sentence) => {
+    const references = sentence.match(/#[\w-]+/g);
+    for (const { orderNumber, status } of orders) {
+      if (!references?.includes(orderNumber) || !/^[a-z]+(?:-[a-z]+)+$/i.test(status)) continue;
+      const spelling = new RegExp("\\b" + status.replaceAll("-", " ") + "\\b", "gi");
+      sentence = sentence.replace(spelling, status);
+    }
+    return sentence;
+  }).join(" ");
+}
+
 export function publishSupportAnswer(draft: string, toolPayloads: readonly SupportReceipt[]) {
   // A mixed draft can claim success anywhere, including in a sentence about a read.
   // Publish the validated facts together without trusting any fragment of that draft.
   if (toolPayloads.some(isAction)) draft = [...new Set(toolPayloads.map(receiptText))].join(" ");
+  else draft = restoreOrderLabels(draft, toolPayloads);
   return finalizeSupportAnswer({ draft, toolPayloads });
 }
