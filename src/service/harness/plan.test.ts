@@ -203,3 +203,25 @@ it("keeps unchanged reviewer grants through a revision that only adds another st
   expect(state.delegations[0]?.active).toBe(true);
   expect(state.evidence.grant).toEqual(["A#1"]);
 });
+
+it("requires an unambiguous assignment when dropping a parent record and replacing a delegated one", () => {
+  const state = runSchema.parse({});
+  const stages = [
+    { ...requirements, document: "A", assignee: "parent" },
+    { ...review, document: "B", assignee: "reviewer", dependsOn: [] },
+  ];
+  expect(applyPlan(state, { ...args, stages })).toHaveProperty("accepted", true);
+  state.goalVersion++;
+  const proposal = { action: "revise", revision: 1, goal: "Review C" };
+  const replacement = { ...requirements, id: "new", document: "C", description: "Review C", assignee: "parent" };
+  expect(applyPlan(state, { ...proposal, stages: [replacement] })).toMatchObject({
+    error: expect.stringContaining("reviewer"), plan: { revision: 1 },
+  });
+  const named = structuredClone(state);
+  expect(applyPlan(named, { ...proposal, stages: [{ ...replacement, id: "review" }] })).toMatchObject({
+    accepted: true, plan: { stages: [{ document: "C", assignee: "reviewer" }] },
+  });
+  expect(applyPlan(state, { ...proposal, stages: [{ ...replacement, assignee: "reviewer" }] })).toMatchObject({
+    accepted: true, plan: { stages: [{ document: "C", assignee: "reviewer" }] },
+  });
+});

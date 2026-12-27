@@ -151,14 +151,25 @@ function sameAssignment(stage: z.infer<typeof assignment>, candidate: z.infer<ty
   );
 }
 
+function requiresReviewer(state: RunState, stage: Plan["stages"][number]) {
+  return stage.assignee === "reviewer" || stage.freshReviewer ||
+    state.delegations.some((grant) => grant.active && grant.stageId === stage.id);
+}
+
 function retainAssignments(state: RunState, stages: z.infer<typeof proposal>["stages"]) {
   const previous = state.plan?.stages ?? [];
   const removed = previous.filter((old) => old.document && !stages.some((stage) => stage.document === old.document));
   const added = stages.filter((stage) => stage.document && !previous.some((old) => old.document === stage.document));
+  const unnamed = removed.filter((old) => !added.some((stage) => stage.id === old.id));
+  const replacements = added.filter((stage) => !removed.some((old) => old.id === stage.id));
+  const single = unnamed.length === 1 && replacements.length === 1;
+  if (!single && unnamed.some((old) => requiresReviewer(state, old)) &&
+    replacements.some((stage) => stage.assignee !== "reviewer" && !stage.freshReviewer))
+    return "Ambiguous replacement. Reuse the replaced stage ID or mark replacement reviews with assignee reviewer.";
   for (const stage of stages) {
     if (!stage.document) continue;
     const retained = previous.find((old) => old.id === stage.id && old.document === stage.document);
-    const replacement = removed.length === 1 && added.length === 1 && added[0] === stage ? removed[0] : undefined;
+    const replacement = single && replacements[0] === stage ? unnamed[0] : removed.find((old) => old.id === stage.id);
     const prior = retained ?? replacement;
     if (!prior) continue;
     if (retained && state.plan?.goalVersion === state.goalVersion && sameAssignment(retained, stage)) continue;
@@ -166,8 +177,7 @@ function retainAssignments(state: RunState, stages: z.infer<typeof proposal>["st
       stage.assignee ??= retained.assignee;
       continue;
     }
-    const delegated = state.delegations.some((grant) => grant.active && grant.stageId === prior.id);
-    if (prior.assignee === "reviewer" || prior.freshReviewer || delegated) stage.assignee = "reviewer";
+    if (requiresReviewer(state, prior)) stage.assignee = "reviewer";
     else stage.assignee ??= prior.assignee;
   }
 }
@@ -217,7 +227,8 @@ export function applyPlan(state: RunState, raw: unknown) {
     if (input.stages.length === 1 && input.stages[0]?.dependsOn.length)
       return reject("A single stage has no other stages to depend on. Set dependsOn to [].");
     if (!validStages(input.stages)) return reject("duplicate, unknown or cyclic dependency");
-    retainAssignments(state, input.stages);
+    const ambiguity = retainAssignments(state, input.stages);
+    if (ambiguity) return reject(ambiguity);
     if (input.stages.some((stage) => stage.assignee === "parent" && stage.freshReviewer))
       return reject("a parent stage cannot require a fresh reviewer");
     if (current && current.goalVersion === state.goalVersion && input.goal !== current.goal)

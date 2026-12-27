@@ -236,12 +236,32 @@ describe.skipIf(!connectionString)("session family", () => {
     });
     const enqueue = (text: string) =>
       admit(pool, owner, { sessionId, lane: "next-turn", requestId: crypto.randomUUID(), text });
+    let wrongHandleAttempted = false;
+    let advertised: unknown;
     const runtime: Runtime = {
       ...documents,
       extension: children,
       async decide(request) {
         const decision = recordedReview(request);
         if (!decision) throw Error("Unexpected request");
+        if (!wrongHandleAttempted && decision.message.toolCalls[0]?.name === "send_message") {
+          const first = await pool.query(
+            `select r.child_id from agent_requests r join agent_turns t on r.parent_turn=t.id
+             where r.root_id=$1 and r.assignment='C' and r.outcome='completed' order by t.position limit 1`,
+            [sessionId],
+          );
+          const previousReviewer = z.uuid().parse(first.rows[0]?.child_id);
+          wrongHandleAttempted = true;
+          advertised = request.tools.find((tool) => tool.name === "send_message")?.parameters;
+          return {
+            message: {
+              role: "assistant", content: "", toolCalls: [{
+                id: "wrong", name: "send_message",
+                arguments: JSON.stringify({ childId: previousReviewer, stageId: "C", message: "Check again" }),
+              }],
+            },
+          };
+        }
         return decision;
       },
     };
@@ -268,6 +288,8 @@ describe.skipIf(!connectionString)("session family", () => {
        where r.root_id=$1 and r.assignment='C' and r.outcome='completed' order by t.position`,
       [sessionId],
     );
+    expect(wrongHandleAttempted).toBe(true);
+    expect(advertised).toMatchObject({ properties: { childId: { enum: [result.rows[1]?.child_id] } } });
     expect(result.rows).toHaveLength(3);
     expect(result.rows[1]).not.toEqual(result.rows[0]);
     expect(result.rows[2]).toEqual(result.rows[1]);

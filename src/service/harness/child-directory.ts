@@ -2,7 +2,7 @@ import type { Pool, PoolClient } from "pg";
 import { z } from "zod";
 import { deliver, enqueue, lockFamily, publish, transaction, type Lease } from "./store";
 import { reserveChild } from "./budget";
-import { documentId } from "./documents";
+import { documentId, parseArguments } from "./documents";
 import type { Operation } from "./contracts";
 import { reservedCall, type Plan, type RunState } from "./state";
 import { readyStages } from "./plan";
@@ -61,6 +61,17 @@ export async function activity(db: PoolClient, lease: Lease) {
     .parse(result.rows);
 }
 
+const source = z.object({ kind: z.literal("review.source"), document: documentId, childId: z.uuid() });
+
+function citedReviewer(state: RunState, document: string) {
+  for (let index = state.turnStart - 1; index >= 0; index--) {
+    const message = state.history[index];
+    if (message?.role !== "runtime") continue;
+    const receipt = source.safeParse(parseArguments(message.content));
+    if (receipt.success && receipt.data.document === document) return receipt.data.childId;
+  }
+}
+
 export function canMessage(
   stage: Plan["stages"][number],
   agent: z.infer<typeof entry>,
@@ -69,7 +80,11 @@ export function canMessage(
 ) {
   if (stage.assignee === "parent" || stage.document !== agent.document) return false;
   const existing = assigned.filter((request) => request.assignment === stage.id && request.outcome !== "failed");
-  if (!existing.length) return !stage.freshReviewer;
+  if (!existing.length) {
+    if (stage.freshReviewer) return false;
+    const cited = citedReviewer(state, agent.document);
+    return !cited || (agent.priorReview && agent.childId === cited);
+  }
   if (!existing.some((request) => request.childId === agent.childId)) return false;
   for (let i = state.history.length - 1; i >= state.turnStart; i--) {
     const message = state.history[i];

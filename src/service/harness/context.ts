@@ -3,15 +3,19 @@ import type { PoolClient } from "pg";
 import { tokenCount, defaultContextHardTokens } from "../agent/context-summary";
 import type { ModelMessage, ModelRequest, ModelTool } from "./contracts";
 import type { Runtime } from "./extension";
-import { parseArguments } from "./documents";
+import { documentId, parseArguments } from "./documents";
 import { citedRecords, planTool, readyStages } from "./plan";
 import { runSchema, type RunState } from "./state";
 import type { Lease } from "./store";
 
+const recordRead = z.strictObject({ document: documentId });
+
 function currentHistory(state: RunState) {
   const { goalStart } = state;
   if (goalStart === undefined) return state.history;
-  const retained = new Set(state.plan?.stages.flatMap((stage) => stage.evidence));
+  // Call IDs can recur after steering. Preserve a prior read only when its
+  // own record was cited before the goal changed.
+  const retained = state.plan?.stages.filter((stage) => stage.citations?.length) ?? [];
   let omitExchange = false;
   return state.history.filter((message, index) => {
     if (index < state.turnStart || index >= goalStart) return true;
@@ -19,10 +23,13 @@ function currentHistory(state: RunState) {
     if (message.role === "runtime")
       return !z.object({ kind: z.literal("child.result") }).safeParse(parseArguments(message.content)).success;
     if (message.role === "assistant") {
-      omitExchange = message.toolCalls.some((call) =>
-        (call.name === "read_document" && !retained.has(call.id)) ||
-        ["run_agent", "send_message", "wait_agent"].includes(call.name),
-      );
+      omitExchange = message.toolCalls.some((call) => {
+        if (call.name !== "read_document") return ["run_agent", "send_message", "wait_agent"].includes(call.name);
+        const read = recordRead.safeParse(parseArguments(call.arguments));
+        return !read.success || !retained.some((stage) =>
+          stage.evidence.includes(call.id) && stage.citations?.includes(read.data.document + "#1"),
+        );
+      });
       return !omitExchange;
     }
     return message.role !== "tool" || !omitExchange;
