@@ -158,6 +158,7 @@ async function prepare(
     return again;
   }
   if (
+    book.shared.exhausted ||
     state.error ||
     Date.now() - state.startedAt >= budget.durationMs ||
     (!state.awaitingDispatch && !book.prepaid && !state.delegatedStep && book.shared.steps >= budget.steps)
@@ -251,7 +252,9 @@ async function checkpoint(
     book.shared.tools += state.toolCount - prior.tools;
     book.shared.retries += state.retries - prior.retries;
     book.shared.revisions += state.revisions - prior.revisions;
-    book.shared.remainingSpend = state.remainingSpend;
+    // A late refund cannot reopen a family that already exceeded its spend.
+    if (state.error === "spend exceeded") book.shared.exhausted = true;
+    book.shared.remainingSpend = book.shared.exhausted ? 0 : state.remainingSpend;
     await persistBudget(db, current.id, book, state);
     return effect;
   });

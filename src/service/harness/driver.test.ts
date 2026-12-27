@@ -26,7 +26,12 @@ const runtime: Runtime = {
 async function start(text: string) {
   const sessionId = crypto.randomUUID();
   await createSession(pool, sessionId, owner);
-  const receipt = await admit(pool, owner, { sessionId, lane: "next-turn", requestId: crypto.randomUUID(), text });
+  const receipt = await admit(pool, owner, {
+    sessionId,
+    lane: "next-turn",
+    requestId: crypto.randomUUID(),
+    text,
+  });
   if ("error" in receipt) throw Error(receipt.error);
   return { sessionId, turnId: receipt.turnId };
 }
@@ -59,13 +64,19 @@ describe.skipIf(!connectionString)("step recovery", () => {
             next.content,
             next.tool_calls.map((call) => ({ id: call.id, ...call.function })),
           );
-        if (requests.length === 3) return reply("", [{ id: "read", name: "search_products", arguments: "{}" }]);
+        if (requests.length === 3)
+          return reply("", [{ id: "read", name: "search_products", arguments: "{}" }]);
         if (requests.length === 4)
           return reply("", [
             {
               id: "finish",
               name: "update_plan",
-              arguments: JSON.stringify({ action: "complete", revision: 1, stageId: "stock", evidence: ["read"] }),
+              arguments: JSON.stringify({
+                action: "complete",
+                revision: 1,
+                stageId: "stock",
+                evidence: ["read"],
+              }),
             },
           ]);
         return reply("Final");
@@ -124,7 +135,9 @@ describe.skipIf(!connectionString)("step recovery", () => {
       "Summarize.",
     ]);
     const row = await pool.query("select state from agent_turns where id=$1", [turnId]);
-    expect(runSchema.parse(z.object({ state: z.unknown() }).parse(row.rows[0]).state).journal[0]).toMatchObject({
+    expect(
+      runSchema.parse(z.object({ state: z.unknown() }).parse(row.rows[0]).state).journal[0],
+    ).toMatchObject({
       superseded: true,
       operations: [{ status: "done" }],
     });
@@ -261,16 +274,66 @@ describe.skipIf(!connectionString)("step recovery", () => {
     await pool.query("update agent_sessions set root_id=$1 where id=$2", [parent.sessionId, child.sessionId]);
     const agent = {
       ...runtime,
-      limits: { tools: 4, steps: 2, retries: 1, revisions: 1, durationMs: 60000, spend: 0.25, reservation: 0.25 },
+      limits: {
+        tools: 4,
+        steps: 2,
+        retries: 1,
+        revisions: 1,
+        durationMs: 60000,
+        spend: 0.25,
+        reservation: 0.25,
+      },
     };
     await runStep(pool, agent);
     expect(await transaction(pool, (db) => reserveChild(db, parent.turnId, child.turnId))).toBe(true);
     await drain(agent);
     expect((await events(pool, owner, parent.sessionId, 0))?.at(-1)?.kind).toBe("failed");
     expect(await events(pool, owner, child.sessionId, 0)).toBeUndefined();
-    const result = await pool.query("select kind from agent_events where turn_id=$1 order by seq desc limit 1", [
-      child.turnId,
-    ]);
+    const result = await pool.query(
+      "select kind from agent_events where turn_id=$1 order by seq desc limit 1",
+      [child.turnId],
+    );
     expect(result.rows).toEqual([{ kind: "completed" }]);
+  });
+
+  it("keeps family overspend terminal after another in-flight reservation refunds", async () => {
+    const parent = await start("Refund");
+    const child = await start("Overrun");
+    await pool.query(
+      "update agent_turns set scheduled_at=clock_timestamp()+interval '1 minute' where id=$1",
+      [child.turnId],
+    );
+    await pool.query("update agent_sessions set root_id=$1 where id=$2", [parent.sessionId, child.sessionId]);
+    const agent: Runtime = {
+      ...runtime,
+      limits: {
+        tools: 4,
+        steps: 8,
+        retries: 1,
+        revisions: 1,
+        durationMs: 60000,
+        spend: 0.5,
+        reservation: 0.25,
+      },
+      decide: async ({ messages }) => {
+        const last = messages.at(-1);
+        if (last?.content === "Refund") {
+          expect(await transaction(pool, (db) => reserveChild(db, parent.turnId, child.turnId))).toBe(true);
+          await runStep(pool, agent);
+          await runStep(pool, agent);
+          return {
+            ...reply("", [{ id: "after", name: "search_products", arguments: "{}" }]),
+            usage: { prompt_tokens: 1, completion_tokens: 1, cost: 0 },
+          };
+        }
+        return { ...reply("Child result"), usage: { prompt_tokens: 1, completion_tokens: 1, cost: 0.6 } };
+      },
+    };
+    await runStep(pool, agent);
+    await drain(agent);
+    const result = await pool.query("select budget,state from agent_turns where id=$1", [parent.turnId]);
+    expect(result.rows[0].budget.remainingSpend).toBe(0);
+    expect(result.rows[0].state.toolCount).toBe(0);
+    expect((await events(pool, owner, parent.sessionId, 0))?.at(-1)?.kind).toBe("failed");
   });
 });

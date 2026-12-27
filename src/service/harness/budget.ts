@@ -24,6 +24,7 @@ const balance = z.object({
   reservation: z.number().positive(),
   stepLimit: z.int().positive(),
   delegated: z.int().nonnegative(),
+  exhausted: z.boolean().default(false),
 });
 type Balance = z.infer<typeof balance>;
 
@@ -38,6 +39,7 @@ function initial(settings: NonNullable<Runtime["limits"]>): Balance {
     reservation: settings.reservation,
     stepLimit: settings.steps,
     delegated: 0,
+    exhausted: false,
   };
 }
 
@@ -50,7 +52,7 @@ export async function reserveChild(db: PoolClient, parentTurnId: string, childTu
   );
   if (!result.rowCount) return false;
   const saved = balance.nullable().parse(result.rows[0].budget) ?? initial(limits);
-  if (saved.remainingSpend < saved.reservation || saved.steps >= saved.stepLimit) return false;
+  if (saved.exhausted || saved.remainingSpend < saved.reservation || saved.steps >= saved.stepLimit) return false;
   const child = await db.query(
     `update agent_turns child set budget_turn_id=parent.id,prepaid=true
      from agent_turns parent join agent_sessions root on parent.session_id=root.id
