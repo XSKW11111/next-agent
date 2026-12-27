@@ -33,4 +33,16 @@ it("validates dependencies, revisions, current evidence and retained work", () =
     accepted: true,
     plan: { revision: 3, stages: [{ status: "completed", evidence: ["read"] }, { status: "pending" }] },
   });
+  state.evidence = {};
+  expect(
+    applyPlan(state, { action: "complete", revision: 3, stageId: "review", evidence: ["read"] }),
+  ).toHaveProperty("error");
+  expect(
+    applyPlan(state, {
+      action: "revise",
+      revision: 3,
+      goal: "A and C",
+      stages: [requirements, { ...review, description: "\u0000" }],
+    }),
+  ).toHaveProperty("error");
 });

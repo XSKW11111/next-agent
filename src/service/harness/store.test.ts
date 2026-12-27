@@ -18,6 +18,14 @@ describe.skipIf(!connectionString)("durable admission", () => {
     await pool.end();
   });
 
+  it("enforces RLS on every agent table in the isolated schema", async () => {
+    const tables = await pool.query(
+      "select relname,relrowsecurity from pg_class where relnamespace=current_schema()::regnamespace and relkind='r' and relname like 'agent_%'",
+    );
+    expect(tables.rows.length).toBeGreaterThanOrEqual(4);
+    for (const row of tables.rows) expect(row.relrowsecurity).toBe(true);
+  });
+
   it("denies impostors, deduplicates, fences stale claims and serializes follow-ups", async () => {
     const sessionId = crypto.randomUUID();
     await createSession(pool, sessionId, owner);

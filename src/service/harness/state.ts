@@ -17,6 +17,7 @@ export const planSchema = z.object({
     .array(
       assignment.extend({
         status: z.enum(["pending", "completed", "partial"]),
+        evidenceGoalVersion: z.int().positive().optional(),
         evidence: z.array(z.string()),
         gap: z.string().optional(),
       }),
@@ -60,6 +61,7 @@ export const runSchema = z.object({
   revisions: z.int().nonnegative().default(0),
   remainingSpend: z.number().nonnegative().optional(),
   reserved: z.number().nonnegative().default(0),
+  delegatedStep: z.boolean().default(false),
   steps: z.int().nonnegative().default(0),
   error: z.string().optional(),
   awaitingDispatch: z.boolean().default(false),

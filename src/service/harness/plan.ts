@@ -1,3 +1,4 @@
+import { persistable } from "./persistence";
 import { z } from "zod";
 import type { ModelTool } from "./contracts";
 import { assignment, planSchema, type RunState } from "./state";
@@ -62,6 +63,7 @@ export function readyStages(state: RunState) {
 export function applyPlan(state: RunState, raw: unknown) {
   const current = state.plan;
   const reject = (error: string) => ({ error, plan: current ?? null });
+  if (!persistable(raw)) return reject("invalid plan arguments");
   const parsed = action.safeParse(raw);
   if (!parsed.success) return reject("invalid plan arguments");
   const input = parsed.data;
@@ -103,10 +105,13 @@ export function applyPlan(state: RunState, raw: unknown) {
     if (!current || !stage) return reject("stage not ready");
     const eligible = new Set([
       ...Object.keys(state.evidence),
-      ...current.stages.filter((other) => stage.dependsOn.includes(other.id)).flatMap((other) => other.evidence),
+      ...current.stages
+        .filter((other) => stage.dependsOn.includes(other.id) && other.evidenceGoalVersion === state.goalVersion)
+        .flatMap((other) => other.evidence),
     ]);
     if (input.evidence.some((id) => !eligible.has(id))) return reject("invalid stage evidence");
     stage.status = input.action === "complete" ? "completed" : "partial";
+    stage.evidenceGoalVersion = state.goalVersion;
     stage.evidence = [...new Set(input.evidence)];
     if (input.action === "partial") stage.gap = input.gap;
     current.revision++;

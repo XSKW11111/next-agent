@@ -1,3 +1,5 @@
+import { budgetFor, persistBudget, limits } from "./budget";
+import { persistable } from "./persistence";
 import type { Pool, PoolClient } from "pg";
 import { z } from "zod";
 import type { ModelDecision, ModelRequest, Operation } from "./contracts";
@@ -12,7 +14,6 @@ export type { Runtime } from "./extension";
 type Batch = RunState["journal"][number];
 type Entry = Batch["operations"][number];
 
-const limits = { steps: 64, tools: 96, revisions: 8, retries: 3, durationMs: 900000, spend: 5, reservation: 0.25 };
 const again = { kind: "yield" } as const;
 const skipped = JSON.stringify({ error: "superseded by new input" });
 const stop = { kind: "fail", text: "I couldn't complete this task within the available resources." } as const;
@@ -72,17 +73,19 @@ async function dispatch(
   operation: Entry,
 ) {
   const { call, operationId } = operation;
+  if (
+    batch.operations.filter((entry) => entry.call.id === call.id).length !== 1 ||
+    Object.hasOwn(state.evidence, call.id)
+  )
+    return reject("duplicate tool call ID");
   const scope = await capabilities(db, lease, state, runtime);
   if (!scope.tools.some((tool) => tool.name === call.name)) return reject("tool not allowed");
   const args = validArguments(call.arguments);
-  if (args === undefined) return reject("invalid JSON");
+  if (args === undefined || !persistable(args)) return reject("invalid JSON");
+  if (call.name === "wait_agent" && batch.operations.length !== 1)
+    return reject("wait must be an isolated decision");
   if (call.name === "update_plan") {
     if (batch.operations.length !== 1) return reject("plan change must be an isolated decision");
-    if (
-      state.revisions >= (runtime.limits ?? limits).revisions &&
-      z.object({ action: z.literal("revise") }).safeParse(args).success
-    )
-      return reject("revision budget exhausted");
     return { text: JSON.stringify(applyPlan(state, args)), evidenceRefs: [] };
   }
   const authorized: Operation = {
@@ -90,7 +93,9 @@ async function dispatch(
     operationId,
     status: operation.status === "started" ? "started" : "pending",
   };
-  return runtime.extension?.intercept(db, lease, state, authorized);
+  const receipt = await runtime.extension?.intercept(db, lease, state, authorized);
+  if (receipt && !persistable(receipt)) return reject("invalid receipt");
+  return receipt;
 }
 
 async function terminal(db: PoolClient, lease: Lease, state: RunState, runtime: Runtime, effect: Effect) {
@@ -140,11 +145,12 @@ async function prepare(
   lease: Lease,
   state: RunState,
   runtime: Runtime,
+  book: Awaited<ReturnType<typeof budgetFor>>,
   send: (job: External) => void,
 ): Promise<Effect> {
   const budget = runtime.limits ?? limits;
-  state.startedAt ??= Date.now();
-  state.remainingSpend ??= budget.spend;
+  state.startedAt ??= book.shared.startedAt;
+  state.remainingSpend = book.shared.remainingSpend;
   const batch = state.journal.at(-1);
   if (state.awaitingDispatch && batch && batch.inputSeq !== lease.input_seq) supersede(state, batch);
   if (lease.cursor_seq !== lease.input_seq) {
@@ -154,7 +160,7 @@ async function prepare(
   if (
     state.error ||
     Date.now() - state.startedAt >= budget.durationMs ||
-    (!state.awaitingDispatch && state.steps >= budget.steps)
+    (!state.awaitingDispatch && !book.prepaid && !state.delegatedStep && book.shared.steps >= budget.steps)
   ) {
     if (state.awaitingDispatch && batch) supersede(state, batch);
     return terminal(db, lease, state, runtime, stop);
@@ -162,7 +168,13 @@ async function prepare(
   if (state.awaitingDispatch && batch) {
     // A step is a committed exchange or terminal proposal. Failed provider
     // attempts and stale generations consume retry/time/spend independently.
-    if (batch.operations.every((entry) => entry.status === "pending")) state.steps++;
+    if (batch.operations.every((entry) => entry.status === "pending")) {
+      if (!state.delegatedStep && book.shared.steps >= budget.steps) {
+        supersede(state, batch);
+        return terminal(db, lease, state, runtime, stop);
+      }
+      state.steps++;
+    }
     const operation = batch.operations.find((operation) => operation.status !== "done");
     if (!operation) {
       state.awaitingDispatch = false;
@@ -181,8 +193,15 @@ async function prepare(
       return terminal(db, lease, state, runtime, { kind: "finish", text: batch.message.content });
     }
     if (operation.status === "pending") state.toolCount++;
-    if (state.toolCount > budget.tools) return observe(state, batch, operation, reject("tool budget exhausted"));
+    if (book.shared.tools + (operation.status === "pending" ? 1 : 0) > budget.tools)
+      return observe(state, batch, operation, reject("tool budget exhausted"));
     if (operation.attempts >= 2) return observe(state, batch, operation, reject("read recovery failed"));
+    if (
+      book.shared.revisions >= budget.revisions &&
+      operation.call.name === "update_plan" &&
+      z.object({ action: z.literal("revise") }).safeParse(validArguments(operation.call.arguments)).success
+    )
+      return observe(state, batch, operation, reject("revision budget exhausted"));
     const observation = await dispatch(db, lease, state, runtime, batch, operation);
     if (observation) return observe(state, batch, operation, observation);
     operation.status = "started";
@@ -192,11 +211,50 @@ async function prepare(
   }
 
   const request = context(state, await capabilities(db, lease, state, runtime), runtime.contextTokens);
-  if (!request || state.remainingSpend < budget.reservation) return terminal(db, lease, state, runtime, stop);
-  state.remainingSpend -= budget.reservation;
-  state.reserved = budget.reservation;
+  if (!request || (!book.prepaid && state.remainingSpend < book.shared.reservation))
+    return terminal(db, lease, state, runtime, stop);
+  if (book.prepaid) {
+    book.prepaid = false;
+    state.delegatedStep = true;
+  } else state.remainingSpend -= book.shared.reservation;
+  state.reserved = book.shared.reservation;
   send({ kind: "generate", request, inputSeq: lease.input_seq, goalVersion: lease.goal_version });
   return { kind: "hold" };
+}
+
+async function checkpoint(
+  pool: Pool,
+  lease: Lease,
+  runtime: Runtime,
+  apply: (
+    db: PoolClient,
+    current: Lease,
+    state: RunState,
+    book: Awaited<ReturnType<typeof budgetFor>>,
+  ) => Promise<Effect>,
+) {
+  return transition(pool, lease, async (db, current) => {
+    const state = runSchema.parse(current.state);
+    const policy = runtime.limits ?? limits;
+    const book = await budgetFor(db, current, policy);
+    state.remainingSpend = book.shared.remainingSpend;
+    current.state = state;
+    const prior = {
+      steps: state.steps,
+      tools: state.toolCount,
+      retries: state.retries,
+      revisions: state.revisions,
+    };
+    const effect = await apply(db, current, state, book);
+    if (state.steps > prior.steps && state.delegatedStep) state.delegatedStep = false;
+    else book.shared.steps += state.steps - prior.steps;
+    book.shared.tools += state.toolCount - prior.tools;
+    book.shared.retries += state.retries - prior.retries;
+    book.shared.revisions += state.revisions - prior.revisions;
+    book.shared.remainingSpend = state.remainingSpend;
+    await persistBudget(db, current.id, book, state);
+    return effect;
+  });
 }
 
 async function perform(pool: Pool, lease: Lease, runtime: Runtime, job: External) {
@@ -224,8 +282,15 @@ async function perform(pool: Pool, lease: Lease, runtime: Runtime, job: External
   let decision: ModelDecision | undefined;
   let observation: Observation | undefined;
   try {
-    if (job.kind === "generate") decision = await runtime.decide({ ...job.request, signal });
-    else observation = await runtime.read({ call: job.call, operationId: job.operationId, lease, signal });
+    if (job.kind === "generate") {
+      const output = await runtime.decide({ ...job.request, signal });
+      if (!persistable(output)) throw Error("Invalid provider output");
+      decision = output;
+    } else {
+      const result = await runtime.read({ call: job.call, operationId: job.operationId, lease, signal });
+      if (!persistable(result)) throw Error("Invalid observation");
+      observation = result;
+    }
   } catch (error) {
     console.error({
       event: "agent.external.failed",
@@ -236,9 +301,7 @@ async function perform(pool: Pool, lease: Lease, runtime: Runtime, job: External
   } finally {
     clearInterval(timer);
   }
-  await transition(pool, lease, async (db, current) => {
-    const state = runSchema.parse(current.state);
-    current.state = state;
+  await checkpoint(pool, lease, runtime, async (db, current, state, book) => {
     if (job.kind === "generate") {
       if (decision) {
         saveDecision(state, current, job.inputSeq, job.goalVersion, decision, Date.now() - started);
@@ -246,9 +309,9 @@ async function perform(pool: Pool, lease: Lease, runtime: Runtime, job: External
           await publish(db, current.session_id, current.id, "progress", "Reviewing evidence");
         }
       } else {
+        if (job.inputSeq !== current.input_seq) return again;
         state.retries++;
-        if (job.inputSeq === current.input_seq && state.retries > (runtime.limits ?? limits).retries)
-          state.error = "provider unavailable";
+        if (book.shared.retries + 1 > (runtime.limits ?? limits).retries) state.error = "provider unavailable";
       }
       return again;
     }
@@ -257,7 +320,7 @@ async function perform(pool: Pool, lease: Lease, runtime: Runtime, job: External
     if (!batch || !operation || operation.status !== "started") throw Error("Read intent lost");
     if (!observation) {
       state.retries++;
-      if (state.retries <= (runtime.limits ?? limits).retries && current.input_seq === batch.inputSeq)
+      if (book.shared.retries + 1 <= (runtime.limits ?? limits).retries && current.input_seq === batch.inputSeq)
         return again;
     }
     return observe(state, batch, operation, observation ?? reject("read failed"));
@@ -271,10 +334,8 @@ export async function runStep(pool: Pool, runtime: Runtime): Promise<boolean> {
   const lease = await claim(pool);
   if (!lease) return false;
   let job: External | undefined;
-  const committed = await transition(pool, lease, async (db, current) => {
-    const state = runSchema.parse(current.state);
-    current.state = state;
-    return prepare(db, current, state, runtime, (next) => {
+  const committed = await checkpoint(pool, lease, runtime, async (db, current, state, book) => {
+    return prepare(db, current, state, runtime, book, (next) => {
       job = next;
     });
   });

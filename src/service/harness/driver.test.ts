@@ -2,7 +2,8 @@ import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { z } from "zod";
-import { admit, createSession, events, claim } from "./store";
+import { reserveChild } from "./budget";
+import { transaction, admit, createSession, events, claim } from "./store";
 import { runStep } from "./driver";
 import { runSchema } from "./state";
 import type { Runtime } from "./extension";
@@ -39,6 +40,7 @@ describe.skipIf(!connectionString)("step recovery", () => {
   beforeAll(async () => {
     await pool.query("create schema " + schema);
     await pool.query(await readFile("supabase/migrations/20261227000000_agent.sql", "utf8"));
+    await pool.query(await readFile("supabase/migrations/20261227000050_agent_budget.sql", "utf8"));
   });
   afterAll(async () => {
     await pool.query("drop schema " + schema + " cascade");
@@ -218,5 +220,57 @@ describe.skipIf(!connectionString)("step recovery", () => {
     expect(
       (await events(pool, owner, sessionId, 0))?.filter((e) => e.kind === "completed").map((e) => e.text),
     ).toEqual(["Revised"]);
+  });
+  it("rejects invalid jsonb before checkpointing nested metadata, arguments and read output", async () => {
+    const { sessionId } = await start("Review");
+    let count = 0;
+    const requests: ModelRequest[] = [];
+    await drain({
+      ...runtime,
+      decide: async (request) => {
+        requests.push(request);
+        count++;
+        if (count === 1) return { ...reply("bad"), metadata: { provider: "\u0000" } };
+        if (count === 2)
+          return { message: { ...reply("bad").message, reasoningDetails: [{ nested: ["\ud800"] }] } };
+        if (count === 3)
+          return reply("", [
+            {
+              id: "bad",
+              name: "update_plan",
+              arguments: JSON.stringify({ action: "create", goal: "\u0000", stages: [] }),
+            },
+          ]);
+        if (count === 4) return reply("", [{ id: "r", name: "search_products", arguments: "{}" }]);
+        return reply("Safe");
+      },
+      read: async () => ({ text: "unsafe\u0000", evidenceRefs: ["X"] }),
+    });
+    expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe("Safe");
+    expect(
+      requests
+        .at(-1)
+        ?.messages.filter((m) => m.role === "tool")
+        .map((m) => m.content),
+    ).toEqual([expect.stringContaining("invalid"), expect.stringContaining("read failed")]);
+  });
+
+  it("charges a prepaid child against the parent before either can generate", async () => {
+    const parent = await start("Parent");
+    const child = await start("Child");
+    await pool.query("update agent_sessions set root_id=$1 where id=$2", [parent.sessionId, child.sessionId]);
+    const agent = {
+      ...runtime,
+      limits: { tools: 4, steps: 2, retries: 1, revisions: 1, durationMs: 60000, spend: 0.25, reservation: 0.25 },
+    };
+    await runStep(pool, agent);
+    expect(await transaction(pool, (db) => reserveChild(db, parent.turnId, child.turnId))).toBe(true);
+    await drain(agent);
+    expect((await events(pool, owner, parent.sessionId, 0))?.at(-1)?.kind).toBe("failed");
+    expect(await events(pool, owner, child.sessionId, 0)).toBeUndefined();
+    const result = await pool.query("select kind from agent_events where turn_id=$1 order by seq desc limit 1", [
+      child.turnId,
+    ]);
+    expect(result.rows).toEqual([{ kind: "completed" }]);
   });
 });
