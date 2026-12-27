@@ -19,10 +19,10 @@ import type { ScriptedModel, SupportMessage, SupportTurnDependencies } from "../
 import { memoryToolCardStore } from "../../../service/tool/customer-tool-cards";
 import type { MessageStore, SequenceUpdate, TurnMessage } from "../../../service/turn/message-store";
 import { createTurnTracingSession } from "../../../service/turn/submit-traced-turn";
-import { POST as createSession } from "./sessions/route";
-import { GET as readMessages, POST as sendMessage } from "./sessions/[id]/messages/route";
-import { POST as confirmProposal } from "./sessions/[id]/handoffs/[proposalId]/confirm/route";
-import { POST as cancelProposal } from "./sessions/[id]/handoffs/[proposalId]/cancel/route";
+import { POST as createSession } from "./sessions/support-baseline";
+import { GET as readMessages, POST as sendMessage } from "./sessions/[id]/messages/support-baseline";
+import { POST as confirmProposal } from "./sessions/[id]/handoffs/[proposalId]/confirm/support-baseline";
+import { POST as cancelProposal } from "./sessions/[id]/handoffs/[proposalId]/cancel/support-baseline";
 import { installChatRuntime, type ChatRuntime, type SessionStore } from "./runtime";
 import { ownerHash } from "./session-ownership";
 

@@ -1,7 +1,6 @@
 "use client";
 
-import { useChat } from "@ai-sdk/react";
-import { DefaultChatTransport } from "ai";
+import { appendEvents, transcript, type ChatEvent } from "./chat-events";
 import dynamic from "next/dynamic";
 import { useEffect, useState } from "react";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
@@ -13,51 +12,91 @@ import { ChatHeading } from "./chat/chat-heading";
 import { ChatShell } from "./chat/chat-shell";
 import { ChatTranscript } from "./chat/chat-transcript";
 import { sendAllowed } from "./chat/send-allowed";
-import { historyMessages, type ChatMessage, type HistoryBody } from "./history-messages";
+import type { ChatMessage } from "./history-messages";
 
 const HandoffCard = dynamic(() => import("./handoff-card").then((mod) => mod.HandoffCard), { ssr: false });
 const ToolCards = dynamic(() => import("./tool-cards").then((mod) => mod.ToolCards), { ssr: false });
 
 export function ChatPanel({ sessionId }: { sessionId: string }) {
-  return <ChatThread sessionId={sessionId} />;
+  return <ChatThread key={sessionId} sessionId={sessionId} />;
 }
 
-function ChatThread({
-  sessionId,
-}: {
-  sessionId: string;
-}) {
-  const { messages, sendMessage, setMessages, status } = useChat<ChatMessage>({
-    transport: new DefaultChatTransport({
-      api: `/api/chat/sessions/${sessionId}/messages`,
-      prepareSendMessagesRequest({ messages: outgoing }) {
-        const latest = outgoing.at(-1);
-        const text = latest === undefined ? "" : textFrom(latest);
-        return { body: { turnId: crypto.randomUUID(), text } };
-      },
-    }),
-  });
+function ChatThread({ sessionId }: { sessionId: string }) {
+  const endpoint = `/api/chat/sessions/${sessionId}/messages`;
+  const [history, setHistory] = useState<readonly ChatEvent[]>([]);
   const [input, setInput] = useState("");
-  const [historyReady, setHistoryReady] = useState(false);
-  const canSend = sendAllowed({ failed: false, restoreHistory: true, historyReady, status });
+  const [ready, setReady] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState("");
+  const [steer, setSteer] = useState<string>();
+  const { messages, active } = transcript(history);
+  const canSend = sendAllowed({
+    failed: false,
+    restoreHistory: true,
+    historyReady: ready,
+    status: sending ? "submitted" : "ready",
+  });
 
   useEffect(() => {
-    let cancelled = false;
-    void fetch(`/api/chat/sessions/${sessionId}/messages`)
-      .then(async (response) => {
-        if (!response.ok || cancelled) return;
-        const body = (await response.json()) as HistoryBody;
-        if (cancelled) return;
-        setMessages(historyMessages(body));
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        if (!cancelled) setHistoryReady(true);
-      });
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    let received: readonly ChatEvent[] = [];
+    async function read() {
+      try {
+        const response = await fetch(`${endpoint}?after=${received.at(-1)?.seq ?? 0}`, {
+          signal: controller.signal,
+          cache: "no-store",
+        });
+        if (response.status === 404) {
+          setReady(false);
+          setError("Session unavailable. Reload to start again.");
+          return;
+        }
+        if (!response.ok) throw new Error("Replay unavailable");
+        const body: unknown = await response.json();
+        if (controller.signal.aborted) return;
+        const next = appendEvents(received, body);
+        if (next.length !== received.length) setHistory(next);
+        received = next;
+        setReady(true);
+      } catch {
+        if (controller.signal.aborted) return;
+        setReady(false);
+      }
+      timer = setTimeout(read, 1000);
+    }
+    void read();
     return () => {
-      cancelled = true;
+      controller.abort();
+      clearTimeout(timer);
     };
-  }, [sessionId, setMessages]);
+  }, [endpoint]);
+
+  async function submit() {
+    const text = input.trim();
+    if (!canSend || !text) return;
+    setSending(true);
+    setError("");
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ turnId: crypto.randomUUID(), text, targetTurnId: steer }),
+      });
+      if (response.status === 409) {
+        setError("That turn closed. Send your message as a new turn.");
+        setSteer(undefined);
+        return;
+      }
+      if (!response.ok) throw new Error("Admission failed");
+      setInput((current) => (current === input ? "" : current));
+      setSteer(undefined);
+    } catch {
+      setError("Could not confirm delivery. Check the transcript before resending.");
+    } finally {
+      setSending(false);
+    }
+  }
 
   return (
     <ChatLayout
@@ -66,17 +105,20 @@ function ChatThread({
       canSend={canSend}
       input={input}
       onInput={setInput}
-      onSubmit={() => {
-        const text = input.trim();
-        if (text === "" || !canSend) return;
-        setInput("");
-        void sendMessage({ text });
-      }}
+      onSubmit={() => void submit()}
+      notice={error}
+      active={active}
+      steer={steer}
+      onSteer={setSteer}
     />
   );
 }
 
 function ChatLayout({
+  notice,
+  active,
+  steer,
+  onSteer,
   messages,
   sessionId,
   canSend,
@@ -84,6 +126,10 @@ function ChatLayout({
   onInput,
   onSubmit,
 }: {
+  notice: string;
+  active: string | undefined;
+  steer: string | undefined;
+  onSteer: (target: string | undefined) => void;
   messages: readonly ChatMessage[];
   sessionId: string;
   canSend: boolean;
@@ -96,7 +142,9 @@ function ChatLayout({
       <ChatCard>
         <ChatHeading />
         <ChatTranscript>
-          {messages.length === 0 ? <p className="text-sm text-muted">Ask about an order, a product, or a person.</p> : null}
+          {messages.length === 0 ? (
+            <p className="text-sm text-muted">Ask about an order, a product, or a person.</p>
+          ) : null}
           {messages.map((message) => {
             const cards = toolCardsOf(message);
             const proposal = proposalOf(message);
@@ -127,6 +175,17 @@ function ChatLayout({
             );
           })}
         </ChatTranscript>
+        {notice && <p role="status">{notice}</p>}
+        {(active || steer) && (
+          <label>
+            <input
+              type="checkbox"
+              checked={steer !== undefined}
+              onChange={(event) => onSteer(event.target.checked ? active : undefined)}
+            />
+            Apply to the current turn
+          </label>
+        )}
         <ChatComposer input={input} canSend={canSend} onInput={onInput} onSubmit={onSubmit} />
       </ChatCard>
     </ChatShell>
@@ -146,7 +205,5 @@ function toolCardsOf(message: ChatMessage): CustomerToolCard[] | undefined {
 }
 
 function textFrom(message: ChatMessage): string {
-  return message.parts
-    .map((part) => (part.type === "text" ? part.text : ""))
-    .join("");
+  return message.parts.map((part) => (part.type === "text" ? part.text : "")).join("");
 }
