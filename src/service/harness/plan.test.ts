@@ -110,3 +110,18 @@ it("requires a scoped stage's own record even when dependencies have valid evide
   expect(complete(["unrelated"])).toHaveProperty("error", "missing evidence for B");
   expect(complete(["first", "second"])).toHaveProperty("accepted", true);
 });
+
+it("keeps unchanged reviewer grants through a revision that only adds another stage", () => {
+  const state = runSchema.parse({});
+  const first = { ...requirements, document: "A" };
+  expect(applyPlan(state, { ...args, stages: [first] })).toHaveProperty("accepted");
+  state.delegations.push({
+    requestId: crypto.randomUUID(), stageId: first.id, document: "A", callId: "grant", active: true,
+  });
+  state.evidence.grant = ["A#1"];
+  expect(applyPlan(state, {
+    ...args, action: "revise", revision: 1, stages: [first, review],
+  })).toHaveProperty("accepted");
+  expect(state.delegations[0]?.active).toBe(true);
+  expect(state.evidence.grant).toEqual(["A#1"]);
+});

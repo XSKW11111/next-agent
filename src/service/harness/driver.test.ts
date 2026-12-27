@@ -10,6 +10,7 @@ import type { Runtime } from "./extension";
 import type { ModelToolCall, ModelRequest } from "./contracts";
 import { duplicatePlan, interruptedSearch } from "./baseline";
 import { children } from "./children";
+import { closeSession } from "./child-directory";
 import { documents } from "./documents";
 import { comparePrompt, recordedReview, summaryPrompt } from "./recorded-review";
 
@@ -54,6 +55,88 @@ describe.skipIf(!connectionString)("step recovery", () => {
   afterAll(async () => {
     await pool.query("drop schema " + schema + " cascade");
     await pool.end();
+  });
+  it("keeps a replacement delegated and never dispatches a blocked read", async ({ onTestFinished }) => {
+    const { turnId, sessionId } = await start("Review a pair of records");
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    const reads: string[] = [];
+    const requests: ModelRequest[] = [];
+    const tools = (id: string, name: string, args: unknown) =>
+      reply("", [{ id, name, arguments: JSON.stringify(args) }]);
+    const stage = (document: string, assignee: string) => ({
+      id: document, document, assignee, criteria: ["delivery"], description: "Review " + document, dependsOn: [],
+    });
+    const own = stage("A", "parent");
+    const decisions = [
+      tools("plan", "update_plan", { action: "create", goal: "pair", stages: [own, stage("B", "reviewer")] }),
+      tools("forbidden", "read_document", { document: "B" }),
+      tools("own", "read_document", { document: "A" }),
+      reply("A is complete."),
+      tools("complete", "update_plan", { action: "complete", revision: 1, stageId: "A", evidence: ["own"] }),
+      tools("prior", "run_agent", { document: "B", task: "Review B", stageId: "B" }),
+      tools("revision", "update_plan", {
+        action: "revise", revision: 2, goal: "replacement",
+        stages: [own, { ...stage("C", "parent"), freshReviewer: false }],
+      }),
+      tools("blocked", "read_document", { document: "C" }),
+      tools("delegate", "run_agent", { document: "C", task: "Review C", stageId: "C" }),
+    ];
+    let steered = false;
+    const runtime: Runtime = {
+      ...documents,
+      extension: children,
+      read(input) {
+        reads.push(input.call.id);
+        return documents.read(input);
+      },
+      async decide(request) {
+        if (request.messages[0]?.content.includes("independent reviewer of")) return reply("Review failed");
+        const next = decisions[requests.length];
+        requests.push(request);
+        if (!next) throw Error("No more decisions");
+        return next;
+      },
+    };
+    for (let i = 0; i < 40; i++) {
+      if (!(await runStep(pool, runtime))) break;
+      const rows = await pool.query("select assignment from agent_requests where parent_turn=$1", [turnId]);
+      if (!steered && rows.rowCount) {
+        steered = true;
+        await admit(pool, owner, {
+          sessionId, lane: "next-step", requestId: crypto.randomUUID(),
+          targetTurnId: turnId, changeGoal: true, text: "Replace the delegated record with C",
+        });
+      }
+      if (rows.rowCount === 2) break;
+    }
+    expect(reads).toEqual(["own"]);
+    expect(requests[1]?.tools.find((tool) => tool.name === "run_agent")?.parameters).toMatchObject({
+      properties: { document: { enum: ["B"] } },
+    });
+    expect(requests[1]?.tools.find((tool) => tool.name === "read_document")?.parameters).toMatchObject({
+      properties: { document: { enum: ["A"] } },
+    });
+    expect(requests[4]?.messages.at(-1)).toMatchObject({
+      role: "system",
+      content: expect.stringContaining('{"action":"complete","revision":1,"stageId":"A","evidence":["own"]}'),
+    });
+    expect(requests[7]?.tools.map((tool) => tool.name)).not.toContain("read_document");
+    expect(requests[7]?.messages[0]?.content).toContain("Pilot Atlas");
+    expect(requests[7]?.messages.some((message) => message.role === "tool" && message.toolCallId === "prior")).toBe(false);
+    const parent = await pool.query("select state from agent_turns where id=$1", [turnId]);
+    const saved = runSchema.parse(parent.rows[0]?.state);
+    expect(saved.plan?.stages).toMatchObject([
+      { id: "A", status: "completed", citations: ["A#1"] },
+      { id: "C", status: "pending", assignee: "reviewer" },
+    ]);
+    expect(saved.history.filter((message) => message.role === "tool").map((message) => message.toolCallId))
+      .toEqual(["plan", "forbidden", "own", "complete", "prior", "revision", "blocked", "delegate"]);
+    expect(saved.evidence).toEqual({});
+    expect((await pool.query(
+      "select assignment,outcome from agent_requests where parent_turn=$1 order by assignment", [turnId],
+    )).rows).toEqual([{ assignment: "B", outcome: "cancelled" }, { assignment: "C", outcome: null }]);
   });
   it("feeds back accepted and rejected baseline plan calls with their exact IDs", async () => {
     const { sessionId } = await start(duplicatePlan.request[0].content);

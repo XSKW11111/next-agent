@@ -65,17 +65,26 @@ export function canMessage(
   stage: Plan["stages"][number],
   agent: z.infer<typeof entry>,
   assigned: Awaited<ReturnType<typeof activity>>,
+  state: RunState,
 ) {
-  if (stage.document !== agent.document) return false;
+  if (stage.assignee === "parent" || stage.document !== agent.document) return false;
   const existing = assigned.filter((request) => request.assignment === stage.id && request.outcome !== "failed");
-  if (existing.length) return existing.some((request) => request.childId === agent.childId);
-  return !stage.freshReviewer;
+  if (!existing.length) return !stage.freshReviewer;
+  if (!existing.some((request) => request.childId === agent.childId)) return false;
+  for (let i = state.history.length - 1; i >= state.turnStart; i--) {
+    const message = state.history[i];
+    if (message?.role === "user") break;
+    if (message?.role === "tool" && existing.some((request) => request.callId === message.toolCallId))
+      return false;
+  }
+  return true;
 }
 
 export function needsNewReviewer(
   stage: Plan["stages"][number],
   agents: Awaited<ReturnType<typeof directory>>,
 ) {
+  if (stage.assignee === "parent") return false;
   return stage.freshReviewer || !agents.some((agent) => agent.priorReview && agent.document === stage.document);
 }
 
@@ -143,7 +152,7 @@ export async function reserve(
     const assigned = (await activity(db, lease)).filter((request) =>
       state.delegations.some((grant) => grant.active && grant.requestId === request.requestId),
     );
-    if (!known || !canMessage(stage, known, assigned)) return undefined;
+    if (!known || !canMessage(stage, known, assigned, state)) return undefined;
     await db.query("savepoint delegation");
     await db.query(
       "update agent_children set idle_since=null,expires_at=null,expired_at=null where child_id=$1",

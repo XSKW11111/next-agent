@@ -1,7 +1,7 @@
 import { persistable } from "./persistence";
 import { z } from "zod";
 import type { ModelTool } from "./contracts";
-import { assignment, planSchema, type RunState } from "./state";
+import { assignment, planSchema, type Plan, type RunState } from "./state";
 
 const proposal = z.strictObject({
   goal: planSchema.shape.goal,
@@ -26,7 +26,7 @@ const action = z.discriminatedUnion("action", [create, revise, resolve, partial]
 export function planTool(state: RunState): ModelTool {
   const plan = state.plan;
   const guidance =
-    "Use only stage IDs in dependsOn, never tool call IDs. Use call IDs in evidence. One action per decision. ";
+    "For document stages set assignee to parent for your own work or reviewer for delegation. Use stage IDs in dependsOn and tool call IDs in evidence. One action per decision. ";
   if (!plan) {
     return {
       name: "update_plan",
@@ -96,30 +96,54 @@ export function readyStages(state: RunState) {
   );
 }
 
+function provesDocument(state: RunState, stage: Plan["stages"][number], id: string) {
+  if (!stage.document || !state.evidence[id]?.includes(stage.document + "#1")) return false;
+  const grant = state.delegations.find((entry) => entry.callId === id);
+  if (grant) return grant.active && grant.stageId === stage.id && grant.document === stage.document;
+  return !stage.freshReviewer && stage.assignee !== "reviewer" &&
+    !state.delegations.some((entry) => entry.active && entry.stageId === stage.id);
+}
+
 export function reviewCompletions(state: RunState) {
-  const ready = readyStages(state);
-  return state.delegations
-    .filter((grant) =>
-      grant.active && Object.hasOwn(state.evidence, grant.callId) &&
-      ready.some((stage) => stage.id === grant.stageId && stage.document === grant.document),
-    )
-    .map((grant) => ({
-      action: "complete",
-      revision: state.plan?.revision,
-      stageId: grant.stageId,
-      evidence: [grant.callId],
-    }));
+  return readyStages(state).flatMap((stage) => {
+    const proof = Object.keys(state.evidence).find((id) => provesDocument(state, stage, id));
+    return proof
+      ? [{ action: "complete", revision: state.plan?.revision, stageId: stage.id, evidence: [proof] }]
+      : [];
+  });
 }
 
 function sameAssignment(stage: z.infer<typeof assignment>, candidate: z.infer<typeof assignment>) {
   return (
     candidate.id === stage.id &&
     candidate.document === stage.document &&
+    candidate.assignee === stage.assignee &&
     !!candidate.freshReviewer === !!stage.freshReviewer &&
     candidate.description === stage.description &&
     JSON.stringify(stage.criteria) === JSON.stringify(candidate.criteria) &&
     JSON.stringify(stage.dependsOn) === JSON.stringify(candidate.dependsOn)
   );
+}
+
+function retainAssignments(state: RunState, stages: z.infer<typeof proposal>["stages"]) {
+  const previous = state.plan?.stages ?? [];
+  const removed = previous.filter((old) => old.document && !stages.some((stage) => stage.document === old.document));
+  const added = stages.filter((stage) => stage.document && !previous.some((old) => old.document === stage.document));
+  for (const stage of stages) {
+    if (!stage.document) continue;
+    const retained = previous.find((old) => old.id === stage.id && old.document === stage.document);
+    const replacement = removed.length === 1 && added.length === 1 && added[0] === stage ? removed[0] : undefined;
+    const prior = retained ?? replacement;
+    if (!prior) continue;
+    if (retained && state.plan?.goalVersion === state.goalVersion && sameAssignment(retained, stage)) continue;
+    if (retained && retained.status !== "pending") {
+      stage.assignee ??= retained.assignee;
+      continue;
+    }
+    const delegated = state.delegations.some((grant) => grant.active && grant.stageId === prior.id);
+    if (prior.assignee === "reviewer" || prior.freshReviewer || delegated) stage.assignee = "reviewer";
+    else stage.assignee ??= prior.assignee;
+  }
 }
 
 export function applyPlan(state: RunState, raw: unknown) {
@@ -151,6 +175,9 @@ export function applyPlan(state: RunState, raw: unknown) {
     if (input.stages.length === 1 && input.stages[0]?.dependsOn.length)
       return reject("A single stage has no other stages to depend on. Set dependsOn to [].");
     if (!validStages(input.stages)) return reject("duplicate, unknown or cyclic dependency");
+    retainAssignments(state, input.stages);
+    if (input.stages.some((stage) => stage.assignee === "parent" && stage.freshReviewer))
+      return reject("a parent stage cannot require a fresh reviewer");
     if (current && current.goalVersion === state.goalVersion && input.goal !== current.goal)
       return reject("goal change requires user authorization");
     if (
@@ -207,19 +234,24 @@ export function applyPlan(state: RunState, raw: unknown) {
         eligibleEvidence: Object.fromEntries([...eligible].map((id) => [id, state.evidence[id] ?? []])),
       };
     }
-    if (input.action === "complete" && stage.document) {
-      const granted = state.delegations.filter((grant) => grant.active && grant.stageId === stage.id);
-      const matching = input.evidence.some((id) =>
-        state.evidence[id]?.includes(stage.document + "#1") &&
-        ((!stage.freshReviewer && !granted.length) || granted.some((grant) => grant.callId === id)),
-      );
-      if (!matching) return reject("missing evidence for " + stage.document);
-    }
+    if (
+      input.action === "complete" &&
+      stage.document &&
+      !input.evidence.some((id) => provesDocument(state, stage, id))
+    )
+      return reject("missing evidence for " + stage.document);
     stage.status = input.action === "complete" ? "completed" : "partial";
     stage.evidenceGoalVersion = state.goalVersion;
     stage.evidence = [...new Set(input.evidence)];
     if (input.action === "partial") stage.gap = input.gap;
     current.revision++;
+  }
+  if ((input.action === "create" || input.action === "revise") && input.stages.some((stage) => stage.document)) {
+    return {
+      accepted: true,
+      plan: state.plan,
+      scheduling: "This plan change contacted no reviewers. Call run_agent or send_message for unassigned reviews.",
+    };
   }
   return { accepted: true, plan: state.plan };
 }

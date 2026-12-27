@@ -204,9 +204,12 @@ async function prepare(
           (state.plan.goalVersion !== state.goalVersion ||
             state.plan.stages.some((stage) => stage.status === "pending")))
       ) {
+        const [resolution] = reviewCompletions(state);
         state.history.push({
           role: "system",
-          content: "Resolve open stages or revise the obsolete plan before publishing.",
+          content: resolution
+            ? "Answer not published. After checking the evidence, call update_plan with " + JSON.stringify(resolution)
+            : "Resolve open stages or revise the obsolete plan before publishing.",
         });
         return again;
       }

@@ -5,7 +5,7 @@ import { beforeAll, afterAll, describe, expect, it } from "vitest";
 import { admit, replay, createSession, claim, transition, transaction } from "./store";
 import { children } from "./children";
 import type { ModelRequest } from "./contracts";
-import { drainInputs } from "./context";
+import { context, drainInputs } from "./context";
 import { closeSession } from "./child-directory";
 import { runStep, type Runtime } from "./driver";
 import { comparisonOrder, documents } from "./documents";
@@ -166,8 +166,20 @@ describe.skipIf(!connectionString)("session family", () => {
     const followUp = await attempt();
     expect(followUp.names).toContain("send_message");
     expect(followUp.names).not.toContain("run_agent");
+    expect(followUp.names).not.toContain("read_document");
+    const read = () => transaction(pool, (db) => children.intercept(db, next, state, {
+      operationId: crypto.randomUUID(), status: "pending",
+      call: { id: "direct", name: "read_document", arguments: JSON.stringify({ document: "B" }) },
+    }));
+    expect((await read())?.text).toContain("send_message");
     expect(followUp.result).toContain("send_message");
     expect(state.delegations).toEqual([]);
+    const direct = runSchema.parse({});
+    expect(applyPlan(direct, {
+      action: "create", goal: "Read directly", stages: [{ ...stage, assignee: "parent" }],
+    })).toHaveProperty("accepted");
+    const directScope = await transaction(pool, (db) => children.prepare(db, next, direct));
+    expect(directScope.tools.map((entry) => entry.name)).toEqual(["read_document", "close_agent"]);
     expect(applyPlan(state, {
       action: "revise", revision: 1, goal: "check", stages: [{ ...stage, freshReviewer: true }],
     })).toHaveProperty("accepted");
@@ -215,6 +227,50 @@ describe.skipIf(!connectionString)("session family", () => {
     expect(reviews.rows).toEqual([{ reviewers: 2 }]);
     const outcome = await replay(pool, owner, sessionId, 0);
     expect(outcome?.events.filter((event) => event.kind === "completed")).toHaveLength(2);
+  });
+  it("addresses the latest cited review across independent comparisons and a summary", async ({ onTestFinished }) => {
+    const sessionId = crypto.randomUUID();
+    await createSession(pool, sessionId, owner);
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    const enqueue = (text: string) =>
+      admit(pool, owner, { sessionId, lane: "next-turn", requestId: crypto.randomUUID(), text });
+    const runtime: Runtime = {
+      ...documents,
+      extension: children,
+      async decide(request) {
+        const decision = recordedReview(request);
+        if (!decision) throw Error("Unexpected request");
+        return decision;
+      },
+    };
+    async function drain() {
+      for (let i = 0; i < 80; i++) if (!(await runStep(pool, runtime))) return;
+      throw Error("Did not drain");
+    }
+    for (let i = 0; i < 2; i++) {
+      const admitted = await enqueue(comparePrompt);
+      if ("error" in admitted) throw Error("No comparison");
+      for (let n = 0; n < 30; n++) {
+        await runStep(pool, runtime);
+        if ((await pool.query("select from agent_requests where parent_turn=$1", [admitted.turnId])).rowCount) break;
+      }
+      await admit(pool, owner, { sessionId, lane: "next-step", requestId: crypto.randomUUID(),
+        targetTurnId: admitted.turnId, text: replacePrompt, changeGoal: true });
+      await drain();
+    }
+    await enqueue(summaryPrompt);
+    await enqueue(verifyPrompt);
+    await drain();
+    const result = await pool.query(
+      `select r.child_id from agent_requests r join agent_turns t on r.parent_turn=t.id
+       where r.root_id=$1 and r.assignment='C' and r.outcome='completed' order by t.position`,
+      [sessionId],
+    );
+    expect(result.rows).toHaveLength(3);
+    expect(result.rows[1]).not.toEqual(result.rows[0]);
+    expect(result.rows[2]).toEqual(result.rows[1]);
   });
   it("cancels old child work at goal admission, fences its lease and rejects cross-session closure", async () => {
     const { sessionId, lease } = await start();
@@ -300,6 +356,38 @@ describe.skipIf(!connectionString)("session family", () => {
     ).toEqual([{ kind: "user" }, { kind: "child.result" }]);
     expect(await closeSession(pool, owner, childId)).toBe(false);
     await closeSession(pool, owner, sessionId);
+  });
+  it("offers a wait on open work and reopens messaging after steering or for a distinct stage", async ({ onTestFinished }) => {
+    const { sessionId, lease, state, childId, requestId } = await start();
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    state.history.push(
+      { role: "user", content: "Review an independent record" },
+      { role: "assistant", content: "", toolCalls: [{ name: "run_agent", id: "delegate", arguments: "{}" }] },
+      { role: "tool", toolCallId: "delegate", content: JSON.stringify({ accepted: true, childId, requestId }) },
+    );
+    const scope = () => transaction(pool, (db) => children.prepare(db, lease, state));
+    const pending = await scope();
+    expect(pending.tools.map((tool) => tool.name)).not.toContain("send_message");
+    expect(pending.instructions).toContain('wait_agent with {"requestId":"' + requestId + '"}');
+    const first = state.plan?.stages[0];
+    if (!first || !state.plan) throw Error("No stage");
+    state.plan.stages.push({ ...first, id: "further" });
+    expect((await scope()).tools.find((tool) => tool.name === "send_message")?.parameters)
+      .toMatchObject({ properties: { stageId: { enum: ["further"] } } });
+    const send = () => transaction(pool, (db) => children.intercept(db, lease, state, {
+      operationId: crypto.randomUUID(), status: "pending",
+      call: {
+        id: "message", name: "send_message",
+        arguments: JSON.stringify({ stageId: "review", childId, message: "Further work" }),
+      },
+    }));
+    expect((await send())?.text).toContain("error");
+    state.history.push({ role: "user", content: "Send additional requirements" });
+    expect((await scope()).tools.find((tool) => tool.name === "send_message")?.parameters)
+      .toMatchObject({ properties: { stageId: { enum: ["review", "further"] } } });
+    expect((await send())?.text).toContain("accepted");
   });
   it("serializes busy sends, refuses cross-session handles, and closes each pending request once", async () => {
     const { sessionId, lease, state, childId } = await start();
@@ -460,12 +548,35 @@ describe.skipIf(!connectionString)("session family", () => {
       drainInputs(db, { ...lease, goal_version: 2, cursor_seq: steering.seq - 1, input_seq: steering.seq },
         state, { ...documents, extension: children, decide: async () => { throw Error("No decision"); } }),
     );
-    expect(state.history.map((entry) => entry.role)).toEqual(["user", "user"]);
+    expect(state.history.map((entry) => entry.role)).toEqual(["user", "assistant", "tool", "tool", "runtime", "user"]);
+    expect(context(state, { tools: [], instructions: "" })?.messages.map((entry) => entry.role))
+      .toEqual(["system", "user", "user"]);
     expect(state.evidence).toEqual({});
     const scope = await transaction(pool, (db) => children.prepare(db, { ...lease, goal_version: 2 }, state));
     expect(scope.instructions).toContain("Pilot Atlas");
     expect(scope.instructions).not.toContain("Pilot Birch");
     await closeSession(pool, owner, sessionId);
+  });
+  it.each([undefined, "reviewer"] as const)("handles a failed review with assignee %s", async (assignee) => {
+    const { sessionId, lease, state, requestId } = await start();
+    const stage = state.plan?.stages[0];
+    const child = await claim(pool);
+    if (!stage || !child) throw Error("No assigned stage");
+    stage.assignee = assignee;
+    await transition(pool, child, async (db, current) => {
+      current.cursor_seq = current.input_seq;
+      return children.finish(db, current, runSchema.parse({}), { kind: "fail", text: "No findings" });
+    });
+    const scope = await transaction(pool, async (db) => {
+      await children.consume(db, lease, state, { kind: "child.result", requestId, goalVersion: 1 });
+      return children.prepare(db, lease, state);
+    });
+    await closeSession(pool, owner, sessionId);
+    expect(scope.tools.some((tool) => tool.name === "read_document")).toBe(assignee === undefined);
+    state.evidence.direct = ["B#1"];
+    const result = applyPlan(state, { action: "complete", revision: 1, stageId: "review", evidence: ["direct"] });
+    if (assignee === "reviewer") expect(result).toHaveProperty("error", "missing evidence for B");
+    else expect(result).toHaveProperty("accepted", true);
   });
   it("binds evidence to the assignment when the same goal and stage ID are reused", async () => {
     const { sessionId, lease, state, requestId } = await start();
@@ -589,7 +700,12 @@ describe.skipIf(!connectionString)("session family", () => {
         expect(facts).not.toContain("Pilot Birch");
       }
       expect(summary?.messages[0]?.content).toContain('"eligibleEvidence":{}');
-      expect(summary?.messages.slice(1).map((entry) => entry.role)).toEqual(["user", "user", "assistant", "user"]);
+      expect(summary?.messages.slice(1).map((entry) => entry.role)).toEqual([
+        "user", "user", "runtime", "assistant", "user",
+      ]);
+      expect(JSON.parse(summary?.messages[3]?.content ?? "{}")).toEqual({
+        kind: "review.source", document: "C", requestId: expect.any(String), childId: expect.any(String), callId: "assign-C",
+      });
       expect(answers.rows).toHaveLength(2);
       expect(answers.rows[0]?.text).toContain("A §1");
       expect(answers.rows[0]?.text).toContain("C §1");
@@ -616,6 +732,7 @@ describe.skipIf(!connectionString)("session family", () => {
         entry.messages.some((message) => message.role === "tool" && message.toolCallId === "follow-plan"));
       expect(returning?.tools.map((tool) => tool.name)).toContain("send_message");
       expect(returning?.tools.map((tool) => tool.name)).not.toContain("run_agent");
+      expect(returning?.tools.map((tool) => tool.name)).not.toContain("read_document");
       expect(
         requests.some((prompt) => prompt.includes("independent reviewer of C") && prompt.includes("C §1")),
       ).toBe(true);

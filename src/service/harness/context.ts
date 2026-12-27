@@ -8,11 +8,14 @@ import { citedRecords, planTool, readyStages } from "./plan";
 import { runSchema, type RunState } from "./state";
 import type { Lease } from "./store";
 
-function omitObsoleteReviews(state: RunState) {
+function currentHistory(state: RunState) {
+  const { goalStart } = state;
+  if (goalStart === undefined) return state.history;
   const retained = new Set(state.plan?.stages.flatMap((stage) => stage.evidence));
   let omitExchange = false;
-  state.history = state.history.filter((message, index) => {
-    if (index < state.turnStart) return true;
+  return state.history.filter((message, index) => {
+    if (index < state.turnStart || index >= goalStart) return true;
+    if (message.role === "system") return false;
     if (message.role === "runtime")
       return !z.object({ kind: z.literal("child.result") }).safeParse(parseArguments(message.content)).success;
     if (message.role === "assistant") {
@@ -23,6 +26,31 @@ function omitObsoleteReviews(state: RunState) {
       return !omitExchange;
     }
     return message.role !== "tool" || !omitExchange;
+  });
+}
+
+const completedReview = z.object({
+  kind: z.literal("child.result"),
+  outcome: z.literal("completed"),
+  document: z.string(),
+  requestId: z.uuid(),
+  childId: z.uuid(),
+  callId: z.string(),
+});
+
+function reviewReceipts(previous: RunState): ModelMessage[] {
+  if (previous.failed) return [];
+  const cited = new Set(previous.plan?.stages.flatMap((stage) => stage.evidence));
+  return previous.history.slice(previous.turnStart).flatMap((message) => {
+    if (message.role !== "runtime") return [];
+    const review = completedReview.safeParse(parseArguments(message.content));
+    if (!review.success || !cited.has(review.data.callId)) return [];
+    const { requestId, childId, document, callId } = review.data;
+    const active = previous.delegations.some((grant) =>
+      grant.active && grant.requestId === requestId && grant.callId === callId && grant.document === document,
+    );
+    if (!active || !previous.evidence[callId]?.length) return [];
+    return [{ role: "runtime", content: JSON.stringify({ kind: "review.source", document, requestId, childId, callId }) }];
   });
 }
 
@@ -39,7 +67,7 @@ export async function drainInputs(db: PoolClient, lease: Lease, state: RunState,
     if (rows.rowCount) {
       const previous = runSchema.parse(z.object({ state: z.unknown() }).parse(rows.rows[0]).state);
       state.previousTurnFailed = previous.failed;
-      state.history = previous.history;
+      state.history = currentHistory(previous);
       if (previous.failed) {
         // Only consumed, successful reviews have evidence under an active grant.
         // Preserve their status for summaries without transferring the grant.
@@ -63,6 +91,7 @@ export async function drainInputs(db: PoolClient, lease: Lease, state: RunState,
         state.history = [
           ...previous.history.slice(0, previous.turnStart),
           ...retained,
+          ...reviewReceipts(previous),
           ...previous.history.slice(-1),
         ];
       }
@@ -89,7 +118,7 @@ export async function drainInputs(db: PoolClient, lease: Lease, state: RunState,
               .flatMap((id) => state.evidence[id] ?? []);
           }
         }
-        omitObsoleteReviews(state);
+        state.goalStart = state.history.length;
         state.previousCitations = undefined;
         state.evidence = {};
       }
@@ -141,24 +170,25 @@ export function context(
   };
   // Pin the active request and all steering before spending space on
   // older evidence. Include entire tool exchanges or none of their messages.
-  let start = state.history.length;
-  const mandatory = state.history.slice(state.turnStart).filter((message) => message.role === "user");
+  const history = currentHistory(state);
+  let start = history.length;
+  const mandatory = history.slice(state.turnStart).filter((message) => message.role === "user");
   let remaining = hardTokens - tokenCount(JSON.stringify([system, tools, ...mandatory]));
   if (remaining < 0) return undefined;
   while (start > 0) {
     let previous = start - 1;
-    while (previous > 0 && state.history[previous]?.role === "tool") previous--;
-    const block = state.history.slice(previous, start);
+    while (previous > 0 && history[previous]?.role === "tool") previous--;
+    const block = history.slice(previous, start);
     if (previous < state.turnStart || block[0]?.role !== "user")
       remaining -= tokenCount(JSON.stringify(block));
     if (remaining < 0) break;
     start = previous;
   }
-  if (start === state.history.length) return undefined;
+  if (start === history.length) return undefined;
   const chosen: ModelMessage[] = [
     system,
-    ...state.history.slice(state.turnStart, start).filter((message) => message.role === "user"),
-    ...state.history.slice(start),
+    ...history.slice(state.turnStart, start).filter((message) => message.role === "user"),
+    ...history.slice(start),
   ];
   if (tokenCount(JSON.stringify([tools, ...chosen])) > hardTokens) return undefined;
   // Trimming places pinned active steering immediately after the system message.
