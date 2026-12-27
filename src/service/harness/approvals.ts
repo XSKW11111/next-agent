@@ -4,9 +4,10 @@ import { isDeepStrictEqual } from "node:util";
 import { approvalCard, approvalDecision, handoffDetails, handoffReceipt } from "../../domain/approval";
 import { advanceHandoff } from "./approval-graph";
 import { deliver, lockFamily, publish, transaction, type Lease } from "./store";
-import { parseArguments } from "./documents";
+import { documentId, parseArguments, readDocument } from "./documents";
 import type { Extension } from "./extension";
 import type { Operation } from "./contracts";
+import type { RunState } from "./state";
 
 const tool = {
   name: "request_handoff",
@@ -177,6 +178,56 @@ export async function recoverApproval(pool: Pool) {
   });
 }
 
+function otherAnswers(state: RunState, proposal: string) {
+  // Keep independent answers on the same line, including their citations and status labels.
+  const answer = proposal
+    .split("\n")
+    .map((line) =>
+      line
+        .split(/(?<=[.!?])(?=\s)/)
+        .filter((sentence) => !/\bhandoff\b|\bpending human review\b/i.test(sentence))
+        .join("")
+        .trimEnd(),
+    )
+    .join("\n")
+    .trim();
+
+  // If a discarded claim shared a sentence with a citation, recover its facts
+  // only from evidence still in scope for this goal.
+  const references = new Set(
+    state.plan?.stages.flatMap(
+      (stage) => stage.citations ?? stage.evidence.flatMap((id) => state.evidence[id] ?? []),
+    ) ?? Object.values(state.evidence).flat(),
+  );
+  const recovered = documentId.options
+    .filter((id) => references.has(id + "#1") && proposal.includes(id + " §1") && !answer.includes(id + " §1"))
+    .map((id) => readDocument(id).text);
+  return [...recovered, answer].join("\n").trim();
+}
+
+function presentHandoff(lease: Lease, state: RunState, proposal: string) {
+  const turn = state.history.slice(state.turnStart);
+  // Only consume() can add a verified receipt. Previous goals can still be in history.
+  for (const message of turn.reverse()) {
+    if (message.role !== "runtime") continue;
+    const receipt = handoffReceipt.safeParse(parseArguments(message.content));
+    if (
+      !receipt.success ||
+      receipt.data.turnId !== lease.id ||
+      receipt.data.goalVersion !== lease.goal_version
+    )
+      continue;
+    const status = "Synthetic handoff: " + receipt.data.outcome + ".";
+    const mixed =
+      turn.filter((entry) => entry.role === "user").length > 1 ||
+      Object.keys(state.evidence).length > 0 ||
+      state.plan?.goalVersion === lease.goal_version;
+    const answer = mixed ? otherAnswers(state, proposal) : "";
+    return answer ? status + "\n\n" + answer : status;
+  }
+  return proposal;
+}
+
 export function withApprovals(base?: Extension): Extension {
   return {
     isReceipt(content) {
@@ -241,6 +292,7 @@ export function withApprovals(base?: Extension): Extension {
           const { operation_id } = z.object({ operation_id: z.uuid() }).parse(outstanding.rows[0]);
           return { kind: "park", requestId: operation_id };
         }
+        effect = { kind: "finish", text: presentHandoff(lease, state, effect.text) };
       }
       return base?.finish(db, lease, state, effect) ?? effect;
     },
