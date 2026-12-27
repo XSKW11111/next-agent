@@ -46,6 +46,7 @@ export type ModelDecision = {
     readonly prompt_tokens: number;
     readonly completion_tokens: number;
     readonly cost?: number;
+    readonly prompt_tokens_details?: { readonly cached_tokens?: number } | null;
   };
   readonly metadata?: {
     readonly id?: string;
