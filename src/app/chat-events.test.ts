@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { appendEvents, transcript } from "./chat-events";
+import { appendEvents, submission, transcript } from "./chat-events";
 
 test("replayed progress collapses when a final message arrives while a follow-up stays queued", () => {
   const first = appendEvents([], {
@@ -29,4 +29,11 @@ test("a cursor gap requires another replay", () => {
   expect(() => appendEvents([], { events: [{ seq: 2, turnId: "b", kind: "input", text: "later" }] })).toThrow(
     "gap",
   );
+});
+
+test("ambiguous delivery reuses the original request only for an identical submission", () => {
+  const previous = { turnId: "retry", text: "hello", targetTurnId: "first" };
+  expect(submission(previous, "hello", "first")).toEqual(previous);
+  expect(submission(previous, "hello", "second").turnId).not.toEqual("retry");
+  expect(submission(previous, "changed", "first").turnId).not.toEqual("retry");
 });

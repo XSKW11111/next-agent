@@ -1,8 +1,8 @@
 "use client";
 
-import { appendEvents, transcript, type ChatEvent } from "./chat-events";
+import { appendEvents, submission, transcript, type ChatEvent } from "./chat-events";
 import dynamic from "next/dynamic";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import type { Proposal } from "../domain/handoff";
 import type { CustomerToolCard } from "../service/tool/customer-tool-cards";
@@ -28,6 +28,7 @@ function ChatThread({ sessionId }: { sessionId: string }) {
   const [ready, setReady] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
+  const pending = useRef<ReturnType<typeof submission> | undefined>(undefined);
   const [steer, setSteer] = useState<string>();
   const { messages, active } = transcript(history);
   const canSend = sendAllowed({
@@ -75,20 +76,23 @@ function ChatThread({ sessionId }: { sessionId: string }) {
   async function submit() {
     const text = input.trim();
     if (!canSend || !text) return;
+    pending.current = submission(pending.current, text, steer);
     setSending(true);
     setError("");
     try {
       const response = await fetch(endpoint, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ turnId: crypto.randomUUID(), text, targetTurnId: steer }),
+        body: JSON.stringify(pending.current),
       });
       if (response.status === 409) {
+        pending.current = undefined;
         setError("That turn closed. Send your message as a new turn.");
         setSteer(undefined);
         return;
       }
       if (!response.ok) throw new Error("Admission failed");
+      pending.current = undefined;
       setInput((current) => (current === input ? "" : current));
       setSteer(undefined);
     } catch {

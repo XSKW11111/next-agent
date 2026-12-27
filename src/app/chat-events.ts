@@ -47,3 +47,14 @@ export function transcript(history: readonly ChatEvent[]) {
   }
   return { messages, active: pending.values().next().value };
 }
+
+type Submission = {
+  readonly turnId: string;
+  readonly text: string;
+  readonly targetTurnId: string | undefined;
+};
+
+export function submission(previous: Submission | undefined, text: string, targetTurnId: string | undefined) {
+  if (previous?.text === text && previous.targetTurnId === targetTurnId) return previous;
+  return { turnId: crypto.randomUUID(), text, targetTurnId };
+}
