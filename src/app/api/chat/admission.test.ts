@@ -46,3 +46,12 @@ test("replay checks the owner before returning public events", async () => {
   expect((await GET(new Request(url + "?after=4", { headers: { cookie } }), context)).status).toBe(404);
   expect(events).toHaveBeenCalledWith({}, expect.any(String), id, 4);
 });
+
+test.each(["hello\u0000", "hello\ud800"])("invalid database text fails before admission", async (text) => {
+  const request = new Request(url, {
+    method: "POST",
+    headers: { cookie },
+    body: JSON.stringify({ turnId, text }),
+  });
+  expect((await POST(request, context)).status).toBe(400);
+});

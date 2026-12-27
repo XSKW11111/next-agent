@@ -37,3 +37,11 @@ test("ambiguous delivery reuses the original request only for an identical submi
   expect(submission(previous, "hello", "second").turnId).not.toEqual("retry");
   expect(submission(previous, "changed", "first").turnId).not.toEqual("retry");
 });
+
+test("replacing a goal has distinct admission identity from clarifying it", () => {
+  const correction = submission(undefined, "use C", "active", false);
+  const replacement = submission(correction, "use C", "active", true);
+  expect(replacement.turnId).not.toEqual(correction.turnId);
+  expect(replacement.changeGoal).toBe(true);
+  expect(submission(replacement, "use C", "active", true)).toEqual(replacement);
+});

@@ -51,10 +51,17 @@ export function transcript(history: readonly ChatEvent[]) {
 type Submission = {
   readonly turnId: string;
   readonly text: string;
+  readonly changeGoal?: boolean;
   readonly targetTurnId: string | undefined;
 };
 
-export function submission(previous: Submission | undefined, text: string, targetTurnId: string | undefined) {
-  if (previous?.text === text && previous.targetTurnId === targetTurnId) return previous;
-  return { turnId: crypto.randomUUID(), text, targetTurnId };
+export function submission(
+  previous: Submission | undefined,
+  text: string,
+  targetTurnId: string | undefined,
+  changeGoal?: boolean,
+) {
+  if (previous?.text === text && previous.targetTurnId === targetTurnId && previous.changeGoal === changeGoal)
+    return previous;
+  return { turnId: crypto.randomUUID(), text, targetTurnId, changeGoal };
 }

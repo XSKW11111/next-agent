@@ -5,7 +5,11 @@ import { ownerHash } from "../../../session-ownership";
 
 const message = z.strictObject({
   turnId: z.uuid(),
-  text: z.string().trim().min(1),
+  text: z
+    .string()
+    .trim()
+    .min(1)
+    .regex(/^[^\u0000\uD800-\uDFFF]+$/u),
 });
 const steering = message.extend({ targetTurnId: z.uuid(), changeGoal: z.boolean().optional() });
 const submission = z.union([message, steering]);

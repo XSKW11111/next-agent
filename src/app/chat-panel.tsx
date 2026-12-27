@@ -29,6 +29,7 @@ function ChatThread({ sessionId }: { sessionId: string }) {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const pending = useRef<ReturnType<typeof submission> | undefined>(undefined);
+  const [changeGoal, setChangeGoal] = useState(false);
   const [steer, setSteer] = useState<string>();
   const { messages, active } = transcript(history);
   const canSend = sendAllowed({
@@ -76,7 +77,7 @@ function ChatThread({ sessionId }: { sessionId: string }) {
   async function submit() {
     const text = input.trim();
     if (!canSend || !text) return;
-    pending.current = submission(pending.current, text, steer);
+    pending.current = submission(pending.current, text, steer, steer ? changeGoal : undefined);
     setSending(true);
     setError("");
     try {
@@ -113,7 +114,12 @@ function ChatThread({ sessionId }: { sessionId: string }) {
       notice={error}
       active={active}
       steer={steer}
-      onSteer={setSteer}
+      onSteer={(target) => {
+        setSteer(target);
+        setChangeGoal(false);
+      }}
+      changeGoal={changeGoal}
+      onChangeGoal={setChangeGoal}
     />
   );
 }
@@ -123,6 +129,8 @@ function ChatLayout({
   active,
   steer,
   onSteer,
+  changeGoal,
+  onChangeGoal,
   messages,
   sessionId,
   canSend,
@@ -132,6 +140,8 @@ function ChatLayout({
 }: {
   notice: string;
   active: string | undefined;
+  changeGoal: boolean;
+  onChangeGoal: (value: boolean) => void;
   steer: string | undefined;
   onSteer: (target: string | undefined) => void;
   messages: readonly ChatMessage[];
@@ -188,6 +198,16 @@ function ChatLayout({
               onChange={(event) => onSteer(event.target.checked ? active : undefined)}
             />
             Apply to the current turn
+          </label>
+        )}
+        {steer && (
+          <label>
+            <input
+              type="checkbox"
+              checked={changeGoal}
+              onChange={(event) => onChangeGoal(event.target.checked)}
+            />
+            Replace the current goal
           </label>
         )}
         <ChatComposer input={input} canSend={canSend} onInput={onInput} onSubmit={onSubmit} />
