@@ -5,11 +5,12 @@ import { beforeAll, afterAll, describe, expect, it } from "vitest";
 import { admit, replay, createSession, claim, transition, transaction } from "../../harness/store";
 import { children, liveReviewers } from "./children";
 import type { ModelRequest } from "../../harness/contracts";
-import { context, drainInputs } from "../../harness/context";
+import { capabilities, context, drainInputs } from "../../harness/context";
 import { closeSession } from "../../harness/child-directory";
 import { runStep, type Runtime } from "../../harness/driver";
 import { comparisonOrder, documents } from "./documents";
 import { recordedChildren, recordedReview, comparePrompt, replacePrompt, summaryPrompt, verifyPrompt } from "./recorded-review";
+import { pilotAgent } from "./agent";
 import { applyPlan } from "./plan";
 import { runSchema } from "./state";
 
@@ -87,6 +88,28 @@ describe.skipIf(!connectionString)("session family", () => {
   afterAll(async () => {
     await pool.query("drop schema " + schema + " cascade");
     await pool.end();
+  });
+  it("offers only plan resolution following a premature answer with all evidence in hand", async ({ onTestFinished }) => {
+    const { sessionId, lease } = await start();
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    const state = runSchema.parse({
+      history: [{ role: "user", content: "Review A" }, { role: "system", content: "Answer withheld" }],
+      evidence: { read: ["A#1"] },
+      plan: {
+        goal: "Review", goalVersion: 1, revision: 1,
+        stages: [{ id: "A", document: "A", description: "Review A", criteria: ["time"],
+          dependsOn: [], status: "pending", evidence: [] }],
+      },
+    });
+    const runtime = pilotAgent(async () => { throw Error("Unexpected generation"); });
+    const scope = () => transaction(pool, (db) => capabilities(db, lease, state, runtime));
+    const repair = await scope();
+    expect(repair.tools.map((tool) => tool.name)).toEqual(["update_plan"]);
+    expect(repair.instructions).toContain('"evidence":["read"]');
+    state.history.push({ role: "user", content: "Check something else." });
+    expect((await scope()).tools.map((tool) => tool.name)).toContain("read_document");
   });
   it("dispatches a ready reviewer before parent reads without blocking prerequisites", async ({ onTestFinished }) => {
     const sessionId = crypto.randomUUID();

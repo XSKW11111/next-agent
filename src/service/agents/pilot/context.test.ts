@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { context } from "../../harness/context";
 import { runSchema as core } from "../../harness/state";
 import { runSchema } from "./state";
-import { pilotHistory } from "./context";
+import { pendingResolution, pilotHistory } from "./context";
 
 it("keeps old reads only for saved citations when a new goal reuses a call ID", () => {
   const record = (id: string, document: string) => [
@@ -75,4 +75,21 @@ it("keeps calls and results without speculative prose when synthesizing a comple
     state.history[0], { role: "assistant", content: "", toolCalls: [call] }, state.history[2],
   ]);
   expect(state.history[1]?.content).toBe("A is faster");
+});
+
+it("offers a resolution only for a rejected answer with evidence for every pending review", () => {
+  const state = runSchema.parse({
+    goalVersion: 2,
+    history: [{ role: "user", content: "Compare" }, { role: "system", content: "Answer withheld" }],
+    plan: {
+      goal: "Compare", goalVersion: 2, revision: 3,
+      stages: [{ id: "A", document: "A", description: "Review A", criteria: ["time"],
+        dependsOn: [], status: "pending", evidence: [] }],
+    },
+  });
+  expect(pendingResolution(state)).toBeUndefined();
+  state.evidence.read = ["A#1"];
+  expect(pendingResolution(state)).toEqual({ action: "complete", revision: 3, stageId: "A", evidence: ["read"] });
+  state.history.push({ role: "user", content: "Use another review." });
+  expect(pendingResolution(state)).toBeUndefined();
 });

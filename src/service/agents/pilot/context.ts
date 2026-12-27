@@ -3,7 +3,7 @@ import type { ModelMessage } from "../../harness/contracts";
 import type { HistoryPolicy } from "../../harness/context";
 import { runSchema, type RunState } from "./state";
 import { documentId, parseArguments } from "./documents";
-import { citedRecords } from "./plan";
+import { citedRecords, reviewCompletions } from "./plan";
 
 const recordRead = z.strictObject({ document: documentId });
 
@@ -58,12 +58,20 @@ function reviewReceipts(previous: RunState): ModelMessage[] {
   });
 }
 
+export function pendingResolution(state: RunState) {
+  if (!state.plan || state.plan.goalVersion !== state.goalVersion || state.history.at(-1)?.role !== "system")
+    return;
+  const stages = state.plan.stages.filter((stage) => stage.status === "pending");
+  const resolutions = reviewCompletions(state);
+  if (resolutions.length === stages.length) return resolutions[0];
+}
+
 export const pilotHistory: HistoryPolicy = {
   checkpoint: runSchema,
   visible(state: RunState) {
     const history = currentHistory(state);
     if (!state.plan || state.plan.goalVersion !== state.goalVersion ||
-        !state.plan.stages.every((stage) => stage.status === "completed")) return history;
+        (!state.plan.stages.every((stage) => stage.status === "completed") && !pendingResolution(state))) return history;
     // Prose attached to a call may speculate about evidence still in flight.
     // Keep the exchange intact for synthesis and leave the journal untouched.
     return history.map((message, index) =>
