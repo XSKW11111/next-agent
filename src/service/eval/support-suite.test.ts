@@ -1,5 +1,6 @@
 import { Pool } from "pg";
 import { expect, it } from "vitest";
+import { z } from "zod";
 import { runSuite } from "./support-suite";
 import { recordedSupport, supportFixture } from "./support-fixture";
 import { scoredLiveCases } from "./live-cases";
@@ -92,6 +93,59 @@ it.skipIf(!connectionString)(
         };
       });
       expect(rows[0]).toMatchObject({ completed: true, duplicateActions: 1 });
+    } finally {
+      await pool.end();
+    }
+  },
+  30000,
+);
+
+it.skipIf(!connectionString)(
+  "grounds the reply in the pending handoff and the reason a claim was declined",
+  async () => {
+    const pool = new Pool({ connectionString });
+    const instructions = new Map<string, string>();
+    try {
+      await runSuite(pool, async (request) => {
+        const latest = request.messages.at(-1);
+        if (latest?.role === "tool") {
+          const { kind, reason } = z
+            .object({ kind: z.string(), reason: z.string().optional() })
+            .parse(JSON.parse(latest.content));
+          instructions.set(reason ?? kind, request.messages[0]?.content ?? "");
+        }
+        return recordedSupport(request);
+      });
+      expect(instructions.get("handoff_proposed")).toContain('button labels "Confirm" and "Cancel"');
+      expect(instructions.get("timezone_unresolved")).toContain("Early Risers could not verify the local time");
+      expect(instructions.get("outside_window")).toContain("No Early Risers code was issued");
+      expect(instructions.get("promotion_eligible")).toContain("Copy window and the issued code");
+      expect(instructions.get("promotion_eligible")).not.toContain("No Early Risers code was issued");
+    } finally {
+      await pool.end();
+    }
+  },
+  30000,
+);
+
+it.skipIf(!connectionString)(
+  "keeps repeated session claims together when the model invents different email addresses",
+  async () => {
+    const pool = new Pool({ connectionString });
+    let claims = 0;
+    try {
+      const rows = await runSuite(pool, async (request) => {
+        const decision = await recordedSupport(request);
+        const call = decision.message.toolCalls[0];
+        if (call?.name === "claim_early_risers") {
+          call.arguments = JSON.stringify({ request: "claim", email: `invented${++claims}@example.com` });
+        }
+        return decision;
+      });
+      expect(rows.find((row) => row.key.startsWith("early-risers-inside/"))).toMatchObject({
+        completed: true,
+        duplicateActions: 0,
+      });
     } finally {
       await pool.end();
     }
