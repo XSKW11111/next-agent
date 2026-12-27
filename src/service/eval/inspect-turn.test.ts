@@ -67,3 +67,20 @@ it("requires the same case and trial keys and reports known denominators", () =>
   expect(() => compareTrials([a], [b])).toThrow();
   expect(() => compareTrials([a, a], [a, a])).toThrow();
 });
+it("hides invented tool names and excludes interrupted billing totals", () => {
+  const call = { name: "do_not_print_me", arguments: "{}", id: "x" };
+  const trace = inspectTurn(
+    runSchema.parse({
+      retries: 1,
+      journal: [
+        {
+          ...decision,
+          message: { ...decision.message, toolCalls: [call] },
+          operations: [{ ...decision.operations[0], call }],
+        },
+      ],
+    }),
+  );
+  expect(JSON.stringify(trace)).not.toContain(call.name);
+  expect(trace).toMatchObject({ costUsd: null, tokens: null });
+});

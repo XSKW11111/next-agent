@@ -1,6 +1,21 @@
 import { z } from "zod";
 import type { RunState } from "../harness/state";
 
+// Provider tool names are untrusted, including on rejected decisions.
+const visibleTools = new Set([
+  "update_plan",
+  "run_agent",
+  "send_message",
+  "wait_agent",
+  "close_agent",
+  "read_document",
+  "check_source",
+  "search_products",
+  "claim_early_risers",
+  "capture_handoff",
+  "lookup_order",
+]);
+
 const usage = z.object({
   prompt_tokens: z.int().nonnegative(),
   completion_tokens: z.int().nonnegative(),
@@ -33,7 +48,7 @@ export function inspectTurn(state: RunState) {
         seen.add(key);
       }
       return {
-        name: /^[A-Za-z0-9_-]{1,64}$/.test(operation.call.name) ? operation.call.name : "invalid",
+        name: visibleTools.has(operation.call.name) ? operation.call.name : "unknown",
         status: operation.status,
         attempts: operation.attempts,
         paired,
