@@ -1,0 +1,66 @@
+import { expect, it } from "vitest";
+import { parseSupportReceipt, publishSupportAnswer } from "./support-receipts";
+
+const products = { kind: "products_found" as const, products: [{ name: "Blue scarf", stockLevel: 2 }] };
+const claimOutage = { kind: "service_unavailable" as const, tool: "claim_early_risers" };
+const pending = parseSupportReceipt("capture_handoff", {
+  kind: "handoff_proposed",
+  draft: { contactEmail: "case@example.org", reason: "Change the delivery" },
+});
+if (!pending) throw Error("Invalid proposal");
+const falseSuccess = "Your discount was applied and your case was opened.";
+
+it("does not expose an invented success or lose a read when the action service is unavailable", () => {
+  expect(publishSupportAnswer(falseSuccess, [claimOutage, products])).toBe(
+    "That service is temporarily unavailable. Blue scarf has 2 in stock.",
+  );
+});
+
+it("separates a pending proposal and an ineligible claim from the model draft", () => {
+  expect(publishSupportAnswer(falseSuccess, [
+    pending,
+    { kind: "promotion_ineligible", reason: "timezone_unresolved" },
+  ])).toBe(
+    "Your request for a person is pending. Choose Confirm to open a case or Cancel to discard the request. " +
+    "I couldn't verify the local time for Early Risers, so no code was issued.",
+  );
+});
+
+it("uses only the matching tool's validated result as evidence", () => {
+  expect(parseSupportReceipt("claim_early_risers", pending)).toBeUndefined();
+  expect(parseSupportReceipt("capture_handoff", claimOutage)).toBeUndefined();
+  expect(parseSupportReceipt("claim_early_risers", { kind: "promotion_eligible" })).toBeUndefined();
+  expect(parseSupportReceipt("capture_handoff", pending)).toMatchObject({ kind: "handoff_proposed" });
+});
+
+it("reports the actual issued code once alongside a tracked order", () => {
+  const claim = parseSupportReceipt("claim_early_risers", {
+    kind: "promotion_eligible",
+    campaign: "Early Risers",
+    code: "EARLY-A8BA32BA",
+    discountPercent: 10,
+    validOn: "2026-10-01",
+    expiresAt: "2026-10-02T00:00:00Z",
+    timezone: "UTC",
+  });
+  const orders = parseSupportReceipt("lookup_order", {
+    kind: "orders_found",
+    orders: [{
+      orderNumber: "#Q126",
+      status: "shipped",
+      tracking: { kind: "tracked", trackingNumber: "T3", trackingUrl: "https://track.example/T3" },
+    }],
+    unmatched_order_count: 0,
+    handoff_eligible: false,
+  });
+  if (!claim || !orders) throw Error("Invalid receipt");
+  expect(publishSupportAnswer("Your code is EARLY-FAKENEWS.", [orders, claim, claim])).toBe(
+    "#Q126 is shipped. https://track.example/T3 Your Early Risers code is EARLY-A8BA32BA for 10% off.",
+  );
+});
+
+it("keeps the filtered model response for read-only requests", () => {
+  expect(publishSupportAnswer("A blue scarf is available. Try EARLY-FAKENEWS.", [products])).toBe(
+    "A blue scarf is available.",
+  );
+});

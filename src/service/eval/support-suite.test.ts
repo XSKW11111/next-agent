@@ -116,6 +116,8 @@ it.skipIf(!connectionString)(
         }
         return recordedSupport(request);
       });
+      expect(instructions.get("handoff_proposed")).toContain('["handoff_proposed"]');
+      expect(instructions.get("timezone_unresolved")).toContain('["promotion_ineligible"]');
       expect(instructions.get("handoff_proposed")).toContain('button labels "Confirm" and "Cancel"');
       expect(instructions.get("timezone_unresolved")).toContain("Early Risers could not verify the local time");
       expect(instructions.get("outside_window")).toContain("No Early Risers code was issued");

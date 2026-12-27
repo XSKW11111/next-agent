@@ -1,7 +1,5 @@
 import { z } from "zod";
-import { parseHandoffResult } from "../../domain/handoff";
-import { parsePromotionResult } from "../../domain/promotion";
-import { finalizeSupportAnswer } from "../answer/finalize-support-answer";
+import { parseSupportReceipt, publishSupportAnswer, type SupportReceipt } from "../answer/support-receipts";
 import { supportSystemPrompt } from "../agent/prompts/system";
 import type { Decide, ModelTool } from "../harness/contracts";
 import type { Runtime } from "../harness/extension";
@@ -59,18 +57,17 @@ function claimForCustomer(args: unknown, state: RunState) {
   return { request: claim.data.request };
 }
 
-function replyInstructions(payload: unknown) {
-  if (parseHandoffResult(payload).ok)
+function replyInstructions(payload: SupportReceipt) {
+  if (payload.kind === "handoff_proposed")
     return 'The proposal awaits a decision. Use the exact button labels "Confirm" and "Cancel" with capital initials. No case has been opened.';
-  const claim = parsePromotionResult(payload);
-  if (!claim.ok || claim.value.kind !== "promotion_ineligible") return "";
-  if (claim.value.reason === "timezone_unresolved")
+  if (payload.kind !== "promotion_ineligible") return "";
+  if (payload.reason === "timezone_unresolved")
     return "Explain that Early Risers could not verify the local time for this session. Name the promotion. No code was issued. Do not suggest retrying in this session.";
   return "No Early Risers code was issued. Explain that the current local time is outside the returned window. Copy the window exactly.";
 }
 
 function supportResults(state: RunState) {
-  const payloads: unknown[] = [];
+  const payloads: SupportReceipt[] = [];
   const missing = new Set<string>();
   const user = customerRequest(state);
   if (/\borders?\b/i.test(user) && /@/.test(user)) missing.add("lookup_order");
@@ -84,8 +81,8 @@ function supportResults(state: RunState) {
         missing.add(operation.call.name);
         continue;
       }
-      const result: unknown = JSON.parse(operation.result);
-      if (z.object({ kind: z.string() }).safeParse(result).success) {
+      const result = parseSupportReceipt(operation.call.name, JSON.parse(operation.result));
+      if (result) {
         payloads.push(result);
         missing.delete(operation.call.name);
       } else missing.add(operation.call.name);
@@ -117,7 +114,8 @@ export function supportRuntime(decide: Decide, execute: ReturnType<typeof suppor
           lease.id,
           operationId,
         );
-        return { text: JSON.stringify(result), evidenceRefs: [operationId] };
+        const receipt = parseSupportReceipt(call.name, result);
+        return { text: JSON.stringify(result), evidenceRefs: receipt ? [receipt.kind] : [] };
       },
       async consume() {
         throw Error("Unexpected support inbox payload");
@@ -132,7 +130,7 @@ export function supportRuntime(decide: Decide, execute: ReturnType<typeof suppor
           });
           return { kind: "yield" };
         }
-        return { kind: "finish", text: finalizeSupportAnswer({ draft: effect.text, toolPayloads: payloads }) };
+        return { kind: "finish", text: publishSupportAnswer(effect.text, payloads) };
       },
     },
   };

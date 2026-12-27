@@ -9,6 +9,10 @@ npm run --silent eval:live -- /tmp/support-before.json > /tmp/support-after.json
 
 Each run creates a unique queue schema, uses the durable worker and deletes its schema after grading. The support runtime supplies the existing support prompt, business tools, answer filter and scored cases. Catalogs, order fixtures, handoff proposals, time and promotion codes are synthetic. No proposal is confirmed. The recorded profile supplies scripted decisions and replies. It measures integration and grading behavior. Model quality requires an independent baseline under the same prompts, model, fixtures and trial count. The older graph capture does not contain these full measurements.
 
+The support grade measures the published reply. The worker keeps the raw model decision in its journal. For handoffs and promotion claims, the worker validates each receipt against the tool that ran and renders the outcome from those receipts. A mixed turn includes the read results and any service outage. Read-only turns retain the filtered model draft. Compare the draft, tool arguments, model context and published event separately when diagnosing a failure. A passing reply can mask an incorrect draft.
+
+The model sees each result kind as its evidence reference. The journal retains the operation ID. A promotion email only selects a customer key when it appears in the current customer request. Otherwise the claim uses the session key.
+
 For an explicitly configured paid run set `AGENT_PROFILE=openrouter`, `OPENROUTER_API_KEY` and `AI_MODEL`. The prompt and synthetic tool results go to the provider. The default is one trial per case. Use `EVAL_TRIALS=5` on both sides for repeated measurements. Each short acceptance variant has its own key. The comparator accepts a report with a `trials` array matching the emitted schema and rejects missing or repeated case/variant/trial keys.
 
 - Completion requires a completed reply for each turn and the existing case grade. The denominator includes failed turns.
