@@ -85,7 +85,15 @@ export async function drainInputs(db: PoolClient, lease: Lease, state: RunState,
             state.previousTurnReviews.push({ document: grant.document, status: "completed", evidenceRefs });
         }
       } else if (previous.delegations.length) {
-        state.previousCitations = [...citedRecords(previous)];
+        const references = citedRecords(previous);
+        state.previousCitations = [...references];
+        const plan = previous.plan;
+        state.previousComparison = !!plan && plan.goalVersion === previous.goalVersion &&
+          references.size >= 2 && new Set(plan.stages.map((stage) => stage.document)).size === references.size &&
+          /\bcompar(?:e|ing|ison)\b/i.test(plan.goal) &&
+          plan.stages.every((stage) => stage.status === "completed" &&
+            documentId.safeParse(stage.document).success && references.has(stage.document + "#1")) &&
+          !previous.journal.some((batch) => batch.operations.some(({ call }) => call.name === "request_handoff"));
       }
       if (previous.failed || previous.delegations.length) {
         const retained = previous.history
@@ -127,6 +135,7 @@ export async function drainInputs(db: PoolClient, lease: Lease, state: RunState,
         }
         state.goalStart = state.history.length;
         state.previousCitations = undefined;
+        state.previousComparison = undefined;
         state.evidence = {};
       }
       state.history.push({ role: "user", content: parsed.data.text });

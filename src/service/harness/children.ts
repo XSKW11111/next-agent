@@ -4,7 +4,7 @@ import {
   activity, assignmentFor, canMessage, canRecontact, citedReviewer, directory,
   needsNewReviewer, requestFor, reserve, retire, settle,
 } from "./child-directory";
-import { comparisonOrder, documentId, documents, parseArguments, readDocument, sourceFacts, summaryReferences } from "./documents";
+import { comparisonOrder, comparisonSummary, documentId, documents, parseArguments, readDocument, sourceFacts } from "./documents";
 import type { Extension, Observation } from "./extension";
 import { assignment, reservedCall, unsafeCallId, type RunState } from "./state";
 import { persistable } from "./persistence";
@@ -410,9 +410,8 @@ export const children: Extension = {
       if (effect.kind === "finish") {
         const pending = (await activity(db, lease)).find((result) => !result.outcome);
         if (pending) return { kind: "park", requestId: pending.requestId };
-        const references = !state.plan && !state.toolCount && !state.previousTurnFailed && state.previousCitations?.length
-          ? summaryReferences(effect.text, state.previousCitations)
-          : citedRecords(state);
+        if (!state.plan) return { kind: "finish", text: comparisonSummary(state, effect.text) };
+        const references = citedRecords(state);
         const missing = documentId.options
           .filter((id) => references.has(id + "#1"))
           .map((id) => id + " §1")

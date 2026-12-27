@@ -55,6 +55,7 @@ const decision = z.object({
 export const runSchema = z.object({
   failed: z.boolean().default(false),
   previousCitations: z.array(z.string()).optional(),
+  previousComparison: z.boolean().optional(),
   previousTurnFailed: z.boolean().default(false),
   previousTurnReviews: z
     .array(

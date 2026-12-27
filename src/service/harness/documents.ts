@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { Runtime, Observation } from "./extension";
+import type { RunState } from "./state";
 
 export const documentId = z.enum(["A", "B", "C"]);
 const documentsById = {
@@ -12,36 +13,22 @@ export function sourceFacts(references: ReadonlySet<string>) {
   return documentId.options.filter((id) => references.has(id + "#1")).map((id) => readDocument(id).text);
 }
 
-const reviewerWords = new Map([["1", "one"], ["single", "one"], ["2", "two"], ["3", "three"]]);
-
-// Link only a complete, unambiguous measurement set to a previously verified
-// record. A shared letter, an amount or an adjacent record is insufficient.
-export function summaryReferences(text: string, previous: readonly string[]) {
-  const references = new Set<string>();
-  const sentences = text.replaceAll("*", "").split(/[!?;\n]|\.(?!\d)/);
-  for (const sentence of sentences) {
-    if (/\b(?:not|never|no|incorrect|wrong|false)\b|n['’]t\b/i.test(sentence)) continue;
-    for (const claim of sentence.split(/(?=\b(?:pilot|record)\s+\w+)/i)) {
-      const label = /^(?:pilot|record)\s+(\w+)\b/i.exec(claim)?.[1];
-      if (!label) continue;
-      const id = documentId.options.find((key) =>
-        key === label || documentsById[key].name === label,
-      );
-      if (!id || !previous.includes(id + "#1")) continue;
-      const record = documentsById[id];
-      const measurements = claim.toLowerCase();
-      const durations = measurements.match(/\b\d+(?:\.\d+)? days?\b/g);
-      const prices = measurements.match(/\$\d+(?:,\d+)*(?:\.\d+)?[a-z]*/g);
-      const counts = [...measurements.matchAll(/\b(\w+) (reviewers?)\b/g)];
-      const count = counts[0]?.[1];
-      if (durations?.length !== 1 || durations[0] !== record.days + " days") continue;
-      if (prices?.length !== 1 || prices[0] !== "$" + record.price) continue;
-      if (counts.length !== 1 || !count) continue;
-      if ((reviewerWords.get(count) ?? count) + " " + counts[0]?.[2] !== record.reviewers) continue;
-      references.add(id + "#1");
-    }
-  }
-  return references;
+// Only a standalone summary of the preceding comparison has a fixed set
+// of facts. Leave additional requests and formatting choices to the model.
+export function comparisonSummary(state: RunState, draft: string) {
+  if (!state.previousComparison || state.previousTurnFailed || state.plan || state.toolCount ||
+      state.goalStart !== undefined || state.history.length !== state.turnStart + 1) return draft;
+  const request = state.history[state.turnStart];
+  if (request?.role !== "user") return draft;
+  const intent = request.content.trim().toLowerCase().replace(/\s+/g, " ")
+    .replace(/[.!?]$/, "")
+    .replace(/^(?:(?:can|could|would) you )?(?:please )?/, "")
+    .replace(/ in (?:one|a|a single|1) (?:short )?paragraph$/, "")
+    .replace(/ (?:it|this|that|the (?:comparison|results|previous answer))$/, "");
+  if (!/^(?:briefly )?(?:summari[sz]e|recap|(?:give me )?(?:a )?(?:(?:brief|short|concise) )?summary)$/.test(intent))
+    return draft;
+  const facts = sourceFacts(new Set(state.previousCitations));
+  return facts.length >= 2 ? facts.join(" ") : draft;
 }
 
 export function comparisonOrder(references: ReadonlySet<string>) {
