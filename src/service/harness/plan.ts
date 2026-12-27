@@ -118,7 +118,14 @@ export function applyPlan(state: RunState, raw: unknown) {
   const reject = (error: string) => ({ error, plan: current ?? null });
   if (!persistable(raw)) return reject("invalid plan arguments");
   const parsed = action.safeParse(raw);
-  if (!parsed.success) return reject("invalid plan arguments");
+  if (!parsed.success) {
+    const failure = reject("invalid plan arguments");
+    if (current) return failure;
+    return {
+      ...failure,
+      hint: "No plan exists for this turn. Use only action=create, goal and stages for the latest request. Omit revision entirely.",
+    };
+  }
   const input = parsed.data;
   if (input.action === "create" && current) return reject("plan already exists");
   if (input.action !== "create" && input.revision !== current?.revision)
