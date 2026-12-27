@@ -76,3 +76,9 @@ it("preserves the catalog status label on the referenced order without rewriting
     "#N805 is awaiting-pickup. Bring the items awaiting pickup to the service desk.",
   );
 });
+
+it("keeps a question about opening a case while blocking a fabricated escalation", () => {
+  const question = "Would you like a person to open a case?";
+  expect(publishSupportAnswer(question, [])).toBe(question);
+  expect(publishSupportAnswer("I have escalated this to our team.", [])).toBe("No action was taken.");
+});

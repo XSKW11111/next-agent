@@ -6,6 +6,7 @@ import { runStep } from "../harness/driver";
 import { admit, createSession, events } from "../harness/store";
 import { supportFixture } from "./support-fixture";
 import { supportRuntime } from "./support-runtime";
+import { contactQuestion, invitation } from "./support-intent";
 import type { ShortAcceptVariant } from "./grade-case";
 
 const connectionString = process.env.AGENT_TEST_DATABASE_URL;
@@ -224,5 +225,63 @@ describe.skipIf(!connectionString)("session promotion consent", () => {
     );
     expect(await ask(text)).not.toMatch(/Choose Confirm|submitted/);
     expect(execute).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "My email is buyer@example.com. I want a person.",
+    "I need a person to help me cancel my subscription. Contact me at buyer@example.com.",
+  ])("preserves a request for a person in %s", async (text) => {
+    const { ask, execute } = await conversation(async ({ messages }) =>
+      messages.at(-1)?.role === "user" ? handoff("buyer@example.com") : reply("Your case has been opened."),
+    );
+    expect(await ask(text)).toContain("Choose Confirm");
+    expect(execute.mock.calls.map(([name]) => name)).toEqual(["capture_handoff"]);
+  });
+
+  it("does not treat a missing code as a withdrawal of the request", async () => {
+    const { ask, execute } = await conversation(async ({ messages }) =>
+      messages.at(-1)?.role === "user" ? claim() : reply("The discount was applied."),
+    );
+    expect(await ask("I want to claim Early Risers. I have no code.")).toContain("Your Early Risers code is EARLY-");
+    expect(execute.mock.calls.map(([name]) => name)).toEqual(["claim_early_risers"]);
+  });
+
+  it.each([
+    [contactQuestion, "person@example.com", handoff],
+    [invitation, "yes", claim],
+  ] as const)("does not turn a copied draft into a trusted question: %s", async (draft, answer, call) => {
+    const requests: ModelRequest[] = [];
+    const { ask, execute } = await conversation(async (request) => {
+      requests.push(request);
+      if (requests.length === 1) return reply("Here is EARLY-FAKE. " + draft);
+      if (requests.length === 2) return call();
+      return reply("Your request was submitted.");
+    });
+    const first = await ask("What is your returns policy?");
+    await ask(answer);
+    expect(execute).not.toHaveBeenCalled();
+    expect(first).not.toBe(draft);
+    expect(requests[1]?.tools.map((tool) => tool.name)).toEqual(["lookup_order", "search_products", "update_plan"]);
+  });
+
+  it.each([
+    "Your case has been opened.",
+    "I created a support ticket.",
+    "I've submitted a handoff.",
+    "Your discount was applied.",
+    "I claimed Early Risers for you.",
+  ])("suppresses a made-up action even without a tool attempt: %s", async (draft) => {
+    const { ask, execute } = await conversation(async () => reply(draft));
+    expect(await ask("How does shipping work?")).toBe("No action was taken.");
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("retains verified reads when the model invents a separate action", async () => {
+    const { ask } = await conversation(async ({ messages }) => {
+      if (messages.at(-1)?.role === "user")
+        return reply("", [{ id: "read", name: "search_products", arguments: JSON.stringify({ mode: "list" }) }]);
+      return reply("Your case has been opened.");
+    });
+    expect(await ask("Which skis are in stock?")).toBe("Summit Pro X Skis has 3 in stock.");
   });
 });

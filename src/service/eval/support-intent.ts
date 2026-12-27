@@ -33,13 +33,13 @@ function requestsPerson(sentence: string) {
   return subject !== command && /^(?:an? )?(?:real )?(?:person|human|representative|agent|handoff)\b/i.test(subject);
 }
 
-function handoffIntent(user: string, previous: string | undefined, cancelled: boolean) {
+function handoffIntent(
+  request: string,
+  addresses: readonly string[],
+  previous: string | undefined,
+  cancelled: boolean,
+) {
   if (cancelled) return;
-  const parts = user.split(/\s+/);
-  const addresses = parts
-    .filter((part) => part.includes("@"))
-    .map((part) => part.replace(/[.,!?]+$/, "").toLowerCase());
-  const request = parts.filter((part) => !part.includes("@")).join(" ");
   const pending = previous === contactQuestion && /^(?:contact me at|my email is|use)?[ .!]*$/i.test(request);
   if (!pending && !request.split(/(?<=[.!?]) /).some(requestsPerson)) return;
   const contact = addresses.length === 1 && contactEmail.safeParse(addresses[0]).data;
@@ -57,9 +57,19 @@ function promotionIntent(user: string, previous: string | undefined, cancelled: 
 export function supportIntent(state: RunState) {
   const inputs = state.history.slice(state.turnStart).filter((message) => message.role === "user");
   const user = inputs.at(-1)?.content.trim().replace(/\s+/g, " ") ?? "";
-  const cancelled = /\b(?:no|cancel|never ?mind|don['’]t|do not|hold off|not now|stop|wait)\b/i.test(
-    user.replace(/\S+@\S+/g, ""),
-  );
+  const addresses: string[] = [];
+  // Preserve sentence boundaries when a contact address comes before the request.
+  const prose = user.split(" ").map((word) => {
+    if (!word.includes("@")) return word;
+    const address = word.replace(/[.,!?]+$/, "");
+    addresses.push(address.toLowerCase());
+    return word.slice(address.length);
+  }).join(" ").trim();
+  const cancelled =
+    /\b(?:never ?mind|don['’]t|do not|hold off|not now|stop|wait)\b/i.test(prose) ||
+    /(?:^|[.,!?;]\s*)(?:actually[, ]+)?(?:no(?: thanks)?|cancel(?: it| that)?)(?:[.,!?;]|$)/i.test(prose);
+  const cancelClaim = cancelled || /\bcancel (?:the |my )?(?:claim|discount|promotion)\b/i.test(prose);
+  const cancelHandoff = cancelled || /\bcancel (?:the |my )?(?:handoff|case|request)\b/i.test(prose);
   // Only the immediately preceding published question can give a short reply meaning.
   const last = state.history[state.turnStart - 1];
   const previous =
@@ -68,8 +78,8 @@ export function supportIntent(state: RunState) {
       : undefined;
   return {
     user,
-    promotion: promotionIntent(user, previous, cancelled),
-    handoff: handoffIntent(user, previous, cancelled),
+    promotion: promotionIntent(user, previous, cancelClaim),
+    handoff: handoffIntent(prose, addresses, previous, cancelHandoff),
   } as const;
 }
 

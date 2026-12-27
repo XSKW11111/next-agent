@@ -160,12 +160,14 @@ export function supportRuntime(decide: Decide, execute: ReturnType<typeof suppor
         }
         if (!payloads.length && handoff?.kind === "needs-contact") return { kind: "finish", text: contactQuestion };
         if (!payloads.length && promotion === "explain") return { kind: "finish", text: invitation };
-        if (promotion === "decline" || rejectedAction)
-          return {
-            kind: "finish",
-            text: payloads.length ? publishSupportReceipts(payloads) : "No action was taken.",
-          };
-        return { kind: "finish", text: publishSupportAnswer(effect.text, payloads) };
+        const text = promotion === "decline" || rejectedAction
+          ? publishSupportReceipts(payloads)
+          : publishSupportAnswer(effect.text, payloads);
+        // Only the two server responses above may create pending consent. Check the final
+        // text after filtering, since removing unsafe sentences can reveal a copied prompt.
+        if (text === invitation || text === contactQuestion)
+          return { kind: "finish", text: "No action was taken." };
+        return { kind: "finish", text };
       },
     },
   };

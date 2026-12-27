@@ -93,13 +93,27 @@ function restoreOrderLabels(draft: string, receipts: readonly SupportReceipt[]) 
 }
 
 export function publishSupportReceipts(toolPayloads: readonly SupportReceipt[]) {
+  if (!toolPayloads.length) return "No action was taken.";
   const draft = [...new Set(toolPayloads.map(receiptText))].join(" ");
   return finalizeSupportAnswer({ draft, toolPayloads });
+}
+
+function describesAction(draft: string) {
+  return draft.split(/(?<=[.!?])\s+/).some((sentence) => {
+    const proposal = /\b(?:case|ticket|handoff|escalation|request)\b/i.test(sentence);
+    const promotion = /\b(?:early risers|promotion|discount|code)\b/i.test(sentence);
+    if (/\bescalated\b/i.test(sentence)) return true;
+    if (proposal && /\b(?:opened|is open|created|filed|raised|submitted|proposed|confirmed|sent|pending)\b/i.test(sentence))
+      return true;
+    return promotion && /\b(?:applied|issued|claimed|redeemed|activated|granted)\b/i.test(sentence);
+  });
 }
 
 export function publishSupportAnswer(draft: string, toolPayloads: readonly SupportReceipt[]) {
   // A mixed draft can claim success anywhere, including in a sentence about a read.
   // Publish the validated facts together without trusting any fragment of that draft.
   if (toolPayloads.some(isAction)) return publishSupportReceipts(toolPayloads);
-  return finalizeSupportAnswer({ draft: restoreOrderLabels(draft, toolPayloads), toolPayloads });
+  const text = finalizeSupportAnswer({ draft: restoreOrderLabels(draft, toolPayloads), toolPayloads });
+  if (describesAction(text)) return publishSupportReceipts(toolPayloads);
+  return text;
 }
