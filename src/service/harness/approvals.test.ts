@@ -194,6 +194,8 @@ describe.skipIf(!connectionString)("synthetic approval recovery", () => {
     ["Two plus two is four. The handoff was confirmed.", "Two plus two is four."],
     ["Two plus two is four. Status: awaiting approval.", "Two plus two is four."],
     ["Two plus two is four.", "Two plus two is four."],
+    ["Outcome: four. Status: pending approval.", "Outcome: four."],
+    ["Two plus two is four. Atlas is pending review.", "Two plus two is four. Atlas is pending review."],
     [
       "The support handoff for **DEMO-1** has been simulated with a **$12.00 (1200 cents)** refund.\n\n" +
         "**Outcome:** Confirmed (Operation ID: `8be097b3-f17e-4d85-b311-645dfb438b17`)\n\n" +

@@ -178,14 +178,25 @@ export async function recoverApproval(pool: Pool) {
   });
 }
 
+function isHandoffReport(sentence: string) {
+  const text = sentence.replace(/[*_`]/g, "").trim().replace(/^[-+]\s*/, "");
+  const status = text.replace(/^(?:status|outcome):\s*/i, "");
+  return (
+    /\bhandoff\b|\boperation id:|^refund amount:/i.test(text) ||
+    /\b(?:pending|awaiting) (?:the )?human (?:approval|review|decision)\b/i.test(text) ||
+    /^(?:pending|awaiting|waiting for) (?:approval|review|a decision)\b/i.test(status) ||
+    /^(?:done|confirmed|declined|expired|revoked|unresolved|pending)?[.!]?$/i.test(status)
+  );
+}
+
 function otherAnswers(state: RunState, proposal: string) {
-  // Keep independent answers on the same line, including their citations and status labels.
+  // A single user message can request both a handoff and an independent answer.
   const answer = proposal
     .split("\n")
     .map((line) =>
       line
         .split(/(?<=[.!?])(?=\s)/)
-        .filter((sentence) => !/\bhandoff\b|\bpending human review\b/i.test(sentence))
+        .filter((sentence) => !isHandoffReport(sentence))
         .join("")
         .trimEnd(),
     )
@@ -218,11 +229,7 @@ function presentHandoff(lease: Lease, state: RunState, proposal: string) {
     )
       continue;
     const status = "Synthetic handoff: " + receipt.data.outcome + ".";
-    const mixed =
-      turn.filter((entry) => entry.role === "user").length > 1 ||
-      Object.keys(state.evidence).length > 0 ||
-      state.plan?.goalVersion === lease.goal_version;
-    const answer = mixed ? otherAnswers(state, proposal) : "";
+    const answer = otherAnswers(state, proposal);
     return answer ? status + "\n\n" + answer : status;
   }
   return proposal;
