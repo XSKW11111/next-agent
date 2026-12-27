@@ -92,10 +92,14 @@ function restoreOrderLabels(draft: string, receipts: readonly SupportReceipt[]) 
   }).join(" ");
 }
 
+export function publishSupportReceipts(toolPayloads: readonly SupportReceipt[]) {
+  const draft = [...new Set(toolPayloads.map(receiptText))].join(" ");
+  return finalizeSupportAnswer({ draft, toolPayloads });
+}
+
 export function publishSupportAnswer(draft: string, toolPayloads: readonly SupportReceipt[]) {
   // A mixed draft can claim success anywhere, including in a sentence about a read.
   // Publish the validated facts together without trusting any fragment of that draft.
-  if (toolPayloads.some(isAction)) draft = [...new Set(toolPayloads.map(receiptText))].join(" ");
-  else draft = restoreOrderLabels(draft, toolPayloads);
-  return finalizeSupportAnswer({ draft, toolPayloads });
+  if (toolPayloads.some(isAction)) return publishSupportReceipts(toolPayloads);
+  return finalizeSupportAnswer({ draft: restoreOrderLabels(draft, toolPayloads), toolPayloads });
 }

@@ -1,16 +1,22 @@
 import { z } from "zod";
-import { parseSupportReceipt, publishSupportAnswer, type SupportReceipt } from "../answer/support-receipts";
+import {
+  parseSupportReceipt,
+  publishSupportAnswer,
+  publishSupportReceipts,
+  type SupportReceipt,
+} from "../answer/support-receipts";
 import { supportSystemPrompt } from "../agent/prompts/system";
 import type { Decide, ModelTool } from "../harness/contracts";
 import type { Runtime } from "../harness/extension";
 import type { RunState } from "../harness/state";
+import { invitation, promotionInstructions, promotionIntent } from "./support-promotion";
 import type { supportFixture } from "./support-fixture";
 
 function tool(name: string, description: string, schema: z.ZodType): ModelTool {
   return { name, description, parameters: z.toJSONSchema(schema) };
 }
 const order_number = z.string().optional();
-const claimArgs = z.strictObject({ request: z.string(), email: z.string().optional() });
+const claimArgs = z.strictObject({ request: z.string().trim().min(1) });
 const tools = [
   tool(
     "lookup_order",
@@ -28,7 +34,7 @@ const tools = [
   ),
   tool(
     "claim_early_risers",
-    "Claim the local promotion on explicit request.",
+    "Check Early Risers eligibility and claim for this session on explicit request or acceptance. Only the customer request is needed.",
     claimArgs,
   ),
   tool(
@@ -39,9 +45,8 @@ const tools = [
 ];
 
 function sessionClaim(args: unknown) {
-  const claim = claimArgs.safeParse(args);
-  // ADR 0004 gives a session one code per local day, regardless of the address in a later turn.
-  return claim.success ? { request: claim.data.request } : args;
+  // ADR 0004 keys the code by session and local day. Discard any invented identity.
+  return claimArgs.strip().safeParse(args).data;
 }
 
 function replyInstructions(payload: SupportReceipt) {
@@ -62,12 +67,20 @@ function supportResults(state: RunState) {
       .filter((message) => message.role === "user")
       .at(-1)?.content ?? "";
   if (/\borders?\b/i.test(user) && /@/.test(user)) missing.add("lookup_order");
-  if (/\bclaim\b/i.test(user) && /early risers/i.test(user)) missing.add("claim_early_risers");
+  const intent = promotionIntent(state);
+  const requested = intent === "request" || intent === "accept";
+  let rejectedClaim = false;
+  if (requested) missing.add("claim_early_risers");
   if (/\bperson\b/i.test(user) && /@/.test(user)) missing.add("capture_handoff");
   for (const batch of state.journal) {
     if (batch.goalVersion !== state.goalVersion || batch.superseded) continue;
     for (const operation of batch.operations) {
       if (!tools.some((tool) => tool.name === operation.call.name)) continue;
+      // A pending or rejected duplicate cannot reopen a fulfilled claim.
+      if (operation.call.name === "claim_early_risers" && !missing.has(operation.call.name)) {
+        rejectedClaim = !requested;
+        continue;
+      }
       if (operation.result === undefined) {
         missing.add(operation.call.name);
         continue;
@@ -79,7 +92,7 @@ function supportResults(state: RunState) {
       } else missing.add(operation.call.name);
     }
   }
-  return { missing: [...missing], payloads };
+  return { missing: [...missing], payloads, intent, rejectedClaim } as const;
 }
 
 export function supportRuntime(decide: Decide, execute: ReturnType<typeof supportFixture>): Runtime {
@@ -91,25 +104,35 @@ export function supportRuntime(decide: Decide, execute: ReturnType<typeof suppor
         "The server does not append its own order, product, promotion, or handoff sentences.",
         "The server publishes verified action receipts for promotion claims and handoffs, including accompanying reads.",
       )
-      .replace("leave the draft empty", "reply with the outage sentence"),
+      .replace("leave the draft empty", "reply with the outage sentence") +
+      " Early Risers uses this session. Never ask for an email to claim it. A short affirmative reply accepts only an immediate, unambiguous invitation to claim.",
     async read() {
       throw Error("Unscoped support read");
     },
     extension: {
       async prepare(_, _lease, state) {
-        const { payloads } = supportResults(state);
-        return { tools, instructions: payloads.map(replyInstructions).filter(Boolean).join("\n") };
+        const { intent, missing, payloads } = supportResults(state);
+        const pending = missing.includes("claim_early_risers");
+        const guidance = !pending && (intent === "request" || intent === "accept")
+          ? "The promotion check has returned. Explain its result without calling it again."
+          : promotionInstructions(intent);
+        return {
+          tools: tools.filter((tool) => tool.name !== "claim_early_risers" || pending),
+          instructions: [guidance, ...payloads.map(replyInstructions)].filter(Boolean).join("\n"),
+        };
       },
-      async intercept(_, lease, _state, { call, operationId }) {
+      async intercept(_, lease, state, { call, operationId }) {
         // These fixture tools use only in-process stores. Complete inside the fenced
         // dispatch transaction to keep simulated effects out of the read retry path.
-        const args: unknown = JSON.parse(call.arguments);
-        const result = await execute(
-          call.name,
-          call.name === "claim_early_risers" ? sessionClaim(args) : args,
-          lease.id,
-          operationId,
-        );
+        let args: unknown = JSON.parse(call.arguments);
+        if (call.name === "claim_early_risers") {
+          if (!supportResults(state).missing.includes(call.name))
+            return { text: JSON.stringify({ error: "No pending promotion request" }), evidenceRefs: [] };
+          args = sessionClaim(args);
+          if (!args)
+            return { text: JSON.stringify({ error: "Supply the customer request" }), evidenceRefs: [] };
+        }
+        const result = await execute(call.name, args, lease.id, operationId);
         const receipt = parseSupportReceipt(call.name, result);
         return { text: JSON.stringify(result), evidenceRefs: receipt ? [receipt.kind] : [] };
       },
@@ -118,7 +141,7 @@ export function supportRuntime(decide: Decide, execute: ReturnType<typeof suppor
       },
       async finish(_, _lease, state, effect) {
         if (effect.kind !== "finish") return effect;
-        const { missing, payloads } = supportResults(state);
+        const { intent, missing, payloads, rejectedClaim } = supportResults(state);
         if (missing.length) {
           state.history.push({
             role: "system",
@@ -126,6 +149,12 @@ export function supportRuntime(decide: Decide, execute: ReturnType<typeof suppor
           });
           return { kind: "yield" };
         }
+        if (!payloads.length && intent === "explain") return { kind: "finish", text: invitation };
+        if (intent === "decline" || rejectedClaim)
+          return {
+            kind: "finish",
+            text: payloads.length ? publishSupportReceipts(payloads) : "No promotion was claimed.",
+          };
         return { kind: "finish", text: publishSupportAnswer(effect.text, payloads) };
       },
     },
