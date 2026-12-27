@@ -27,6 +27,8 @@ Start a fresh session with `AGENT_RECORDED_DELAY_MS=1500 AGENT_CHILD_IDLE_MS=200
 3. Queue “Summarize in one paragraph.” as a new turn. Reload to replay progress. To exercise crash recovery, stop the worker after C returns and restart it. A running lease becomes reclaimable after 60 seconds. Check for one comparison and one summary citing A §1 and C §1.
 4. After idle expiry send “Ask the same C reviewer to verify its citation.” in a new turn. Verify that the two completed C rows in `agent_requests` have the same child ID and distinct parent and child turn IDs. The reviewer restores its prior findings and can read only C.
 
+For delegated work, call `update_plan` before reading. Use the record letter as the stage ID and `document`. Use stage IDs in `dependsOn` and tool call IDs in `evidence`. Keep section references such as `A#1` out of IDs. If the plan fails schema validation, check the returned `issues` for field paths and corrections. The saved revision stays unchanged.
+
 Set `assignee` to `parent` for a direct read or `reviewer` for a delegated stage. When steering replaces one delegated document with another, the new stage still requires a reviewer. Creating or revising a plan does not contact the reviewer.
 
 A repeat review of a document defaults to `send_message` when a reviewer from a previous turn has evidence for it. For a new independent review of the same record, set `freshReviewer: true` on the plan stage to make `run_agent` available. A follow-up summary can use the preceding answer’s cited records. A new stage needs its own evidence.

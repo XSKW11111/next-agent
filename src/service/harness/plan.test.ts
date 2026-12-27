@@ -16,6 +16,47 @@ it("explains how to recover from a previous turn's revision without accepting it
   expect(applyPlan(state, args)).toMatchObject({ accepted: true, plan: { revision: 1 } });
 });
 
+it("distinguishes stage identifiers from citations and reports each invalid field without changing the plan", () => {
+  const state = runSchema.parse({});
+  const stages = [
+    { ...requirements, id: "A#1", document: "A", assignee: "parent" },
+    { ...review, id: "B#2", document: "B", assignee: "reviewer", dependsOn: ["A#1"] },
+  ];
+  const rule = expect.stringContaining("Use the record letter");
+  expect(applyPlan(state, { ...args, stages })).toMatchObject({
+    error: "invalid plan arguments",
+    plan: null,
+    issues: [
+      { field: "stages[0].id", message: rule },
+      { field: "stages[1].id", message: rule },
+      { field: "stages[1].dependsOn[0]", message: rule },
+    ],
+  });
+  expect(state.plan).toBeUndefined();
+  expect(planTool(state).description).toContain("Use the record letter");
+  const corrected = stages.map((stage) => ({ ...stage, id: stage.document, dependsOn: [] }));
+  expect(applyPlan(state, { ...args, stages: corrected })).toHaveProperty("accepted", true);
+  expect(applyPlan(state, { ...args, action: "revise", revision: 1, stages })).toMatchObject({
+    issues: expect.arrayContaining([{ field: "stages[0].id", message: rule }]),
+  });
+  expect(applyPlan(state, { action: "complete", revision: 1, stageId: "A#1", evidence: ["read"] })).toMatchObject({
+    issues: [{ field: "stageId", message: rule }],
+  });
+  expect(state.plan).toMatchObject({ revision: 1, stages: [{ id: "A" }, { id: "B" }] });
+});
+
+it("identifies other schema errors without reflecting untrusted extra keys", () => {
+  const state = runSchema.parse({});
+  const result = applyPlan(state, { ...args, stages: [{ ...requirements, criteria: [] }], "ignored input": 1 });
+  expect(result).toMatchObject({
+    issues: [
+      { field: "stages[0].criteria", message: expect.any(String) },
+      { field: "arguments", message: expect.any(String) },
+    ],
+  });
+  expect(JSON.stringify(result)).not.toContain("ignored input");
+});
+
 it("validates dependencies, revisions, current evidence and retained work", () => {
   const state = runSchema.parse({});
   expect(

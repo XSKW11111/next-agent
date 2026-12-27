@@ -23,9 +23,25 @@ const partial = resolve.extend({
 });
 const action = z.discriminatedUnion("action", [create, revise, resolve, partial]);
 
+const identifierGuidance =
+  "Use the record letter alone for a document stage ID. Keep section citations out of IDs and dependsOn. ";
+
+function planIssue(issue: z.core.$ZodIssue) {
+  const field = z.core.toDotPath(issue.path) || "arguments";
+  if (issue.code === "invalid_format" && issue.format === "regex")
+    return {
+      field,
+      message: identifierGuidance + "Use 1–96 letters (A-Z, a-z), digits, underscores, dots or hyphens. No #.",
+    };
+  if (issue.code === "unrecognized_keys")
+    return { field, message: "Remove fields outside the advertised action schema." };
+  return { field, message: issue.message };
+}
+
 export function planTool(state: RunState): ModelTool {
   const plan = state.plan;
   const guidance =
+    identifierGuidance +
     "For document stages set assignee to parent for your own work or reviewer for delegation. Use stage IDs in dependsOn and tool call IDs in evidence. One action per decision. ";
   if (!plan) {
     return {
@@ -152,7 +168,10 @@ export function applyPlan(state: RunState, raw: unknown) {
   if (!persistable(raw)) return reject("invalid plan arguments");
   const parsed = action.safeParse(raw);
   if (!parsed.success) {
-    const failure = reject("invalid plan arguments");
+    const failure = {
+      ...reject("invalid plan arguments"),
+      issues: parsed.error.issues.slice(0, 8).map(planIssue),
+    };
     if (current) return failure;
     return {
       ...failure,
