@@ -156,6 +156,16 @@ describe.skipIf(!connectionString)("session family", () => {
     const next = await claim(pool);
     if (!next) throw Error("no follow-up");
     const state = runSchema.parse({});
+    state.history.push(
+      { role: "user", content: "Verify B with the reviewer." },
+      { role: "assistant", content: "", toolCalls: [
+        { id: "blocked", name: "read_document", arguments: JSON.stringify({ document: "B" }) },
+      ] },
+      { role: "tool", toolCallId: "blocked", content: JSON.stringify({ error: "Read denied" }) },
+    );
+    const correction = await transaction(pool, (db) => children.prepare(db, next, state));
+    expect(correction.instructions).toContain("use update_plan now");
+    expect(correction.tools).toEqual([]);
     const stage = { id: "check", document: "B", description: "Check B", criteria: ["citation"], dependsOn: [] };
     expect(applyPlan(state, { action: "create", goal: "check", stages: [stage] })).toHaveProperty("accepted");
     const attempt = () => transaction(pool, async (db) => {

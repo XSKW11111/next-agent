@@ -201,6 +201,24 @@ export const children: Extension = {
     const requests = await activity(db, lease);
     const work = reviewWork(state, requests, agents);
     const { fresh, targets, readable, readyActions, pending, unavailableSources, reusable, returning, reviewedDocuments } = work;
+    // A denied direct read of a previously delegated record needs a new
+    // assignment. Avoid advertising more reads until the model fixes the plan.
+    if (!state.plan && reviewedDocuments.size) {
+      const last = state.history.at(-1);
+      const assistant = state.history.at(-2);
+      if (last?.role === "tool" && assistant?.role === "assistant") {
+        const prior = assistant.toolCalls.find((call) => call.id === last.toolCallId);
+        const input = prior?.name === "read_document" && read.safeParse(parseArguments(prior.arguments));
+        if (input && input.success && reviewedDocuments.has(input.data.document)) {
+          const plan = followUpPlan(input.data.document);
+          return {
+            tools: [],
+            instructions: "The direct read was denied. To verify with the same reviewer, use update_plan now. " +
+              "Create the stage before contacting the reviewer. Suggested arguments: " + JSON.stringify(plan),
+          };
+        }
+      }
+    }
     const scoped = state.plan?.stages.some((stage) => stage.document) || readable.length < documentId.options.length;
     const tools = scoped ? [] : [...documents.tools];
     if (scoped && readable.length) {

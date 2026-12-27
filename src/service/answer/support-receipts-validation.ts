@@ -19,9 +19,9 @@ function unsupportedClaim(draft: string, receipts: readonly SupportReceipt[]) {
   for (const sentence of draft.split(/(?<=[.!?])\s+/)) {
     if (!found && /\b(?:order|shipment|package|parcel)\b/i.test(sentence) &&
         /\b(?:shipped|delivered|processing|cancelled|canceled|in transit|refunded|returned)\b/i.test(sentence)) return true;
-    if (!proposed && /\bescalated\b/i.test(sentence)) return true;
+    if (!proposed && /\b(?:escalated|confirm or cancel)\b/i.test(sentence)) return true;
     if (!proposed && /\b(?:case|ticket|handoff|escalation|request)\b/i.test(sentence) &&
-        (handoffSuccess.test(sentence) || /\b(?:pending|proposed)\b/i.test(sentence))) return true;
+        (handoffSuccess.test(sentence) || /\b(?:pending|proposed|captured|forwarded)\b/i.test(sentence))) return true;
     if (!/\b(?:early risers|promotion|discount|code|coupon)\b/i.test(sentence)) continue;
     const code = /\b(?:code(?: is |: )|use (?:the )?code )[`*]*([\w-]+)/i.exec(sentence)?.[1];
     if (code && (promotion?.kind !== "promotion_eligible" || code !== promotion.code)) return true;

@@ -217,6 +217,8 @@ it.each([
   "Your code is FREE100.",
   "Your discount is 99% off.",
   "Your ticket is now open.",
+  "I’ve captured your handoff to our team.",
+  "Please Confirm or Cancel your request.",
 ])("withholds unsupported facts even with unrelated evidence: %s", (text) => {
   expect(reviewSupportAnswer(text, []).kind).toBe("fallback");
   expect(reviewSupportAnswer("Blue scarf has 2 in stock. " + text, [products]).kind).toBe("fallback");
