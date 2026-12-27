@@ -56,6 +56,39 @@ describe.skipIf(!connectionString)("step recovery", () => {
     await pool.query("drop schema " + schema + " cascade");
     await pool.end();
   });
+  it("requires a scoped plan before a multi-record batch while allowing individual direct reads", async () => {
+    await start("Review these pilot records");
+    const reads: string[] = [];
+    const requests: ModelRequest[] = [];
+    const read = (id: string, document: string) => ({ id, name: "read_document", arguments: JSON.stringify({ document }) });
+    const decisions = [
+      reply("", [read("first", "B"), read("second", "C")]),
+      reply("", [read("single", "B")]),
+      reply("Finished a single record"),
+    ];
+    await drain({
+      ...documents,
+      extension: children,
+      read(input) {
+        reads.push(input.call.id);
+        return documents.read(input);
+      },
+      async decide(request) {
+        const next = decisions[requests.length];
+        requests.push(request);
+        if (!next) throw Error("Unexpected extra decision");
+        return next;
+      },
+    });
+    expect(reads).toEqual(["single"]);
+    expect(requests[0]?.messages[0]?.content).toContain("before any read_document");
+    expect(requests[1]?.messages.slice(-2)).toMatchObject([
+      { role: "tool", toolCallId: "first", content: expect.stringContaining("update_plan") },
+      { role: "tool", toolCallId: "second", content: expect.stringContaining("update_plan") },
+    ]);
+    expect(requests[1]?.messages[0]?.content).toContain('"eligibleEvidence":{}');
+  });
+
   it("keeps a replacement delegated and never dispatches a blocked read", async ({ onTestFinished }) => {
     const { turnId, sessionId } = await start("Review a pair of records");
     onTestFinished(async () => {

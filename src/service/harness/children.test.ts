@@ -313,6 +313,8 @@ describe.skipIf(!connectionString)("session family", () => {
         current.cursor_seq = current.input_seq;
         const scoped = await children.prepare(db, current, runSchema.parse({}));
         expect(scoped.tools.map((tool) => tool.name)).toEqual(["read_document"]);
+        expect(scoped.instructions).toContain("independent reviewer of B only");
+        expect(scoped.instructions).not.toContain("update_plan");
         const scopedState = runSchema.parse({ evidence: { citation: ["B#1"] } });
         const read = async (document: string) =>
           children.intercept(db, current, scopedState, {

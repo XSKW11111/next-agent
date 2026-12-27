@@ -57,6 +57,43 @@ it("identifies other schema errors without reflecting untrusted extra keys", () 
   expect(JSON.stringify(result)).not.toContain("ignored input");
 });
 
+it("offers only the writable revision fields when a model copies server-owned stage state", () => {
+  const state = runSchema.parse({ evidence: { source: ["A#1"] } });
+  expect(applyPlan(state, args)).toHaveProperty("accepted", true);
+  expect(applyPlan(state, {
+    action: "complete", revision: 1, stageId: "compare", evidence: ["source"],
+  })).toHaveProperty("accepted", true);
+  state.goalVersion++;
+  const replacement = { ...review, description: "Review a replacement" };
+  const candidate = {
+    action: "revise", revision: 2, goal: "New comparison", stages: [requirements, replacement],
+  };
+  const before = structuredClone(state);
+  const result = applyPlan(state, {
+    ...candidate,
+    stages: [
+      { ...requirements, evidence: ["spoofed"], status: "completed", citations: ["A#1"], evidenceGoalVersion: 1 },
+      { ...replacement, status: "pending" },
+    ],
+  });
+  expect(result).toMatchObject({
+    error: "invalid plan arguments",
+    issues: [
+      { field: "stages[0]", message: expect.stringContaining("status") },
+      { field: "stages[1]", message: expect.stringContaining("status") },
+    ],
+    expectedArguments: candidate,
+  });
+  expect(JSON.stringify(result)).not.toContain("spoofed");
+  const extra = applyPlan(state, { ...candidate, stages: [requirements, { ...replacement, "unsafe key": 1 }] });
+  expect(extra).not.toHaveProperty("expectedArguments");
+  expect(JSON.stringify(extra)).not.toContain("unsafe key");
+  expect(state).toEqual(before);
+  expect(applyPlan(state, candidate)).toMatchObject({
+    accepted: true, plan: { revision: 3, stages: [{ evidence: ["source"] }, { evidence: [] }] },
+  });
+});
+
 it("validates dependencies, revisions, current evidence and retained work", () => {
   const state = runSchema.parse({});
   expect(

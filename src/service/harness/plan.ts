@@ -10,6 +10,10 @@ const proposal = z.strictObject({
 const create = proposal.extend({ action: z.literal("create") });
 const revision = z.int().positive();
 const revise = proposal.extend({ action: z.literal("revise"), revision });
+// Only project recognized snapshot fields for a retry. The submitted operation
+// remains rejected until the model sends a strict revision.
+const copiedStage = planSchema.shape.stages.element.partial().extend(assignment.shape).strict();
+const copiedRevision = revise.extend({ stages: z.array(copiedStage).min(1) });
 const resolve = z.strictObject({
   action: z.literal("complete"),
   revision,
@@ -32,6 +36,12 @@ function planIssue(issue: z.core.$ZodIssue) {
     return {
       field,
       message: identifierGuidance + "Use 1–96 letters (A-Z, a-z), digits, underscores, dots or hyphens. No #.",
+    };
+  if (issue.code === "unrecognized_keys" && issue.path[0] === "stages")
+    return {
+      field,
+      message: "Omit status, evidence, citations, evidenceGoalVersion and gap. The server retains resolved work. Writable fields are " +
+        Object.keys(assignment.shape).join(", ") + ".",
     };
   if (issue.code === "unrecognized_keys")
     return { field, message: "Remove fields outside the advertised action schema." };
@@ -172,7 +182,20 @@ export function applyPlan(state: RunState, raw: unknown) {
       ...reject("invalid plan arguments"),
       issues: parsed.error.issues.slice(0, 8).map(planIssue),
     };
-    if (current) return failure;
+    if (current) {
+      const copy = copiedRevision.safeParse(raw);
+      if (!copy.success) return failure;
+      const expectedArguments = {
+        ...copy.data,
+        revision: current.revision,
+        stages: copy.data.stages.map((stage) => assignment.strip().parse(stage)),
+      };
+      return {
+        ...failure,
+        correction: "Retry update_plan with the editable fields only. Leave saved status and evidence to the server.",
+        expectedArguments,
+      };
+    }
     return {
       ...failure,
       hint: "No plan exists for this turn. Use only action=create, goal and stages for the latest request. Omit revision entirely.",
