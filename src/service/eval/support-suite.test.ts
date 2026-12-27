@@ -13,7 +13,18 @@ it.skipIf(!connectionString)(
   async () => {
     const pool = new Pool({ connectionString });
     try {
-      const results = await runSuite(pool, recordedSupport);
+      const lookupGuidance: string[] = [];
+      const results = await runSuite(pool, async (request) => {
+        const last = request.messages.at(-1);
+        if (last?.role === "tool" && last.content.includes("orders_found"))
+          lookupGuidance.push(request.messages[0]?.content ?? "");
+        return recordedSupport(request);
+      });
+      expect(lookupGuidance.length).toBeGreaterThan(0);
+      for (const guidance of lookupGuidance) {
+        expect(guidance).toContain("status labels exactly as returned");
+        expect(guidance).toContain("No handoff was requested or proposed");
+      }
       expect(results.map((r) => r.key)).toEqual(
         scoredLiveCases.map((row) => [row.id, row.variant ?? "default", 1].join("/")),
       );

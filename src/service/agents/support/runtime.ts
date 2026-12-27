@@ -180,6 +180,10 @@ export function supportRuntime(decide: Decide, execute: Execute): Runtime {
             "An earlier receipt cannot establish current eligibility. The tool reuses an existing code for the same session and local day.",
           );
         }
+        if (payloads.some((row) => row.kind === "orders_found" || row.kind === "order_not_found")) {
+          guidance.push("Keep each order number with its own status and tracking link. Copy the status labels exactly as returned.");
+          if (!handoff) guidance.push("The lookup email is for orders only. No handoff was requested or proposed. Do not ask for confirmation.");
+        }
         if (handoff?.kind === "needs-contact") guidance.push(contactQuestion);
         if (payloads.length && !missing.length && payloads.every((result) => result.kind === "service_unavailable"))
           guidance.push("Return only this outage message now: " + outageSentence);
