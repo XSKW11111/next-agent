@@ -1,0 +1,339 @@
+import { readFile } from "node:fs/promises";
+import { Pool } from "pg";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { z } from "zod";
+import { reserveChild } from "./budget";
+import { transaction, admit, createSession, events, claim } from "./store";
+import { runStep } from "./driver";
+import { runSchema } from "./state";
+import type { Runtime } from "./extension";
+import type { ModelToolCall, ModelRequest } from "./contracts";
+import { duplicatePlan, interruptedSearch } from "./baseline";
+
+const schema = "steps_" + crypto.randomUUID().replaceAll("-", "");
+const connectionString = process.env.AGENT_TEST_DATABASE_URL;
+const pool = new Pool({ connectionString, options: "-c search_path=" + schema });
+const owner = "c".repeat(64);
+const reply = (content: string, toolCalls: ModelToolCall[] = []) =>
+  ({ message: { role: "assistant", content, toolCalls } }) as const;
+const runtime: Runtime = {
+  instructions: "Use the supplied facts.",
+  tools: [{ name: "search_products", description: "Read", parameters: { type: "object" } }],
+  read: async ({ call }) => ({ text: call.id, evidenceRefs: ["A"] }),
+  decide: async () => reply("Done"),
+};
+
+async function start(text: string) {
+  const sessionId = crypto.randomUUID();
+  await createSession(pool, sessionId, owner);
+  const receipt = await admit(pool, owner, {
+    sessionId,
+    lane: "next-turn",
+    requestId: crypto.randomUUID(),
+    text,
+  });
+  if ("error" in receipt) throw Error(receipt.error);
+  return { sessionId, turnId: receipt.turnId };
+}
+
+async function drain(agent: Runtime) {
+  for (let i = 0; i < 50; i++) if (!(await runStep(pool, agent))) return;
+  throw Error("worker did not become idle");
+}
+
+describe.skipIf(!connectionString)("step recovery", () => {
+  beforeAll(async () => {
+    await pool.query("create schema " + schema);
+    await pool.query(await readFile("supabase/migrations/20261227000000_agent.sql", "utf8"));
+    await pool.query(await readFile("supabase/migrations/20261227000050_agent_budget.sql", "utf8"));
+  });
+  afterAll(async () => {
+    await pool.query("drop schema " + schema + " cascade");
+    await pool.end();
+  });
+  it("feeds back accepted and rejected baseline plan calls with their exact IDs", async () => {
+    const { sessionId } = await start(duplicatePlan.request[0].content);
+    const requests: ModelRequest[] = [];
+    await drain({
+      ...runtime,
+      decide: async (request) => {
+        requests.push(request);
+        const next = [duplicatePlan.accepted, duplicatePlan.rejected][requests.length - 1];
+        if (next)
+          return reply(
+            next.content,
+            next.tool_calls.map((call) => ({ id: call.id, ...call.function })),
+          );
+        if (requests.length === 3)
+          return reply("", [{ id: "read", name: "search_products", arguments: "{}" }]);
+        if (requests.length === 4)
+          return reply("", [
+            {
+              id: "finish",
+              name: "update_plan",
+              arguments: JSON.stringify({
+                action: "complete",
+                revision: 1,
+                stageId: "stock",
+                evidence: ["read"],
+              }),
+            },
+          ]);
+        return reply("Final");
+      },
+    });
+    const responses = requests[2]?.messages
+      .filter((message) => message.role === "tool")
+      .map((m) => ({ id: m.toolCallId, result: JSON.parse(m.content) }));
+    expect(responses).toMatchObject([
+      { id: "plan-1", result: { accepted: true, plan: { revision: 1 } } },
+      { id: "plan-2", result: { error: "plan already exists", plan: { revision: 1 } } },
+    ]);
+    const messages = requests[1]?.messages.filter((message) => message.role !== "system");
+    expect(messages?.map((m) => m.role)).toEqual(["user", "assistant", "tool"]);
+    expect(
+      (await events(pool, owner, sessionId, 0))?.filter((e) => e.kind === "completed").map((e) => e.text),
+    ).toEqual(["Final"]);
+  });
+  it("records a wholly superseded decision and only sends the follow-up to the next turn", async () => {
+    const { sessionId, turnId } = await start(interruptedSearch.request[0].content);
+    const requests: ModelRequest[] = [];
+    const reads: string[] = [];
+    await drain({
+      ...runtime,
+      read: async (input) => {
+        reads.push(input.call.id);
+        return runtime.read(input);
+      },
+      decide: async (request) => {
+        requests.push(request);
+        if (requests.length === 1) {
+          for (const input of interruptedSearch.duringGeneration) {
+            await admit(pool, owner, {
+              sessionId,
+              requestId: crypto.randomUUID(),
+              lane: input.lane,
+              text: input.text,
+              targetTurnId: turnId,
+            });
+          }
+          return reply(
+            "",
+            interruptedSearch.superseded.tool_calls.map((call) => ({ id: call.id, ...call.function })),
+          );
+        }
+        return reply(requests.length === 2 ? "Hello." : "Summary.");
+      },
+    });
+    expect(reads).toEqual([]);
+    expect(requests[1]?.messages.filter((m) => m.role !== "system")).toEqual(interruptedSearch.nextRequest);
+    expect(requests[2]?.messages.filter((m) => m.role !== "system").map((m) => m.content)).toEqual([
+      "List products",
+      "Stop",
+      "Just say hello",
+      "Hello.",
+      "Summarize.",
+    ]);
+    const row = await pool.query("select state from agent_turns where id=$1", [turnId]);
+    expect(
+      runSchema.parse(z.object({ state: z.unknown() }).parse(row.rows[0]).state).journal[0],
+    ).toMatchObject({
+      superseded: true,
+      operations: [{ status: "done" }],
+    });
+  });
+  it("recovers a durable decision and preserves the first read when steering interrupts the second", async () => {
+    const { sessionId, turnId } = await start("Read A and B");
+    const reads: string[] = [];
+    const calls = ["a", "b", "c"].map((id) => ({ id, name: "search_products", arguments: "{}" }));
+    const requests: ModelRequest[] = [];
+    const agent = {
+      ...runtime,
+      decide: async (request: ModelRequest) => {
+        requests.push(request);
+        return requests.length === 1 ? reply("checking", calls) : reply("Revised");
+      },
+      read: async (input: Parameters<Runtime["read"]>[0]) => {
+        reads.push(input.call.id);
+        if (input.call.id === "b")
+          await admit(pool, owner, {
+            sessionId,
+            lane: "next-step",
+            targetTurnId: turnId,
+            requestId: crypto.randomUUID(),
+            text: "Replace B",
+            changeGoal: true,
+          });
+        return runtime.read(input);
+      },
+    };
+    while (!requests.length) await runStep(pool, agent);
+    const crashed = await claim(pool, 0);
+    expect(crashed?.id).toEqual(turnId);
+    await drain(agent);
+    expect(reads).toEqual(["a", "b"]);
+    expect(requests[1]?.messages.filter((m) => m.role === "tool").map((m) => m.toolCallId)).toEqual([
+      "a",
+      "b",
+      "c",
+    ]);
+    expect(requests[1]?.messages.at(-1)?.content).toBe("Replace B");
+    expect(
+      (await events(pool, owner, sessionId, 0))?.filter((e) => e.kind === "completed").map((e) => e.text),
+    ).toEqual(["Revised"]);
+  });
+  it("resumes a started read under the same operation ID without rerunning completed siblings", async () => {
+    const { turnId, sessionId } = await start("Check two records");
+    const calls = ["left", "right"].map((id) => ({ id, name: "search_products", arguments: "{}" }));
+    const ids: string[] = [];
+    let generations = 0;
+    const agent: Runtime = {
+      ...runtime,
+      decide: async () => (++generations === 1 ? reply("Checking", calls) : reply("Done")),
+      read: async (input) => {
+        ids.push(input.operationId);
+        if (ids.length === 2) {
+          await pool.query("update agent_turns set lease_until=clock_timestamp() where id=$1", [turnId]);
+        }
+        return runtime.read(input);
+      },
+    };
+    await drain(agent);
+    expect(ids).toHaveLength(3);
+    expect(ids[0]).not.toEqual(ids[1]);
+    expect(ids[1]).toEqual(ids[2]);
+    expect((await events(pool, owner, sessionId, 0))?.filter((e) => e.kind === "completed")).toHaveLength(1);
+  });
+  it("aborts an in-flight decision on steering and omits outdated dispatch", async () => {
+    const { sessionId, turnId } = await start("first");
+    let aborted = false;
+    let first = true;
+    await drain({
+      ...runtime,
+      decide: async ({ signal }) => {
+        if (!first) return reply("Revised");
+        first = false;
+        await admit(pool, owner, {
+          sessionId,
+          lane: "next-step",
+          targetTurnId: turnId,
+          text: "second",
+          requestId: crypto.randomUUID(),
+        });
+        if (!signal) throw Error("missing cancellation");
+        await Promise.race([
+          new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true })),
+          new Promise((resolve) => setTimeout(resolve, 750)),
+        ]);
+        aborted = signal.aborted;
+        return reply("Stale");
+      },
+    });
+    expect(aborted).toBe(true);
+    expect(
+      (await events(pool, owner, sessionId, 0))?.filter((e) => e.kind === "completed").map((e) => e.text),
+    ).toEqual(["Revised"]);
+  });
+  it("rejects invalid jsonb before checkpointing nested metadata, arguments and read output", async () => {
+    const { sessionId } = await start("Review");
+    let count = 0;
+    const requests: ModelRequest[] = [];
+    await drain({
+      ...runtime,
+      decide: async (request) => {
+        requests.push(request);
+        count++;
+        if (count === 1) return { ...reply("bad"), metadata: { provider: "\u0000" } };
+        if (count === 2)
+          return { message: { ...reply("bad").message, reasoningDetails: [{ nested: ["\ud800"] }] } };
+        if (count === 3)
+          return reply("", [
+            {
+              id: "bad",
+              name: "update_plan",
+              arguments: JSON.stringify({ action: "create", goal: "\u0000", stages: [] }),
+            },
+          ]);
+        if (count === 4) return reply("", [{ id: "r", name: "search_products", arguments: "{}" }]);
+        return reply("Safe");
+      },
+      read: async () => ({ text: "unsafe\u0000", evidenceRefs: ["X"] }),
+    });
+    expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe("Safe");
+    expect(
+      requests
+        .at(-1)
+        ?.messages.filter((m) => m.role === "tool")
+        .map((m) => m.content),
+    ).toEqual([expect.stringContaining("invalid"), expect.stringContaining("read failed")]);
+  });
+
+  it("charges a prepaid child against the parent before either can generate", async () => {
+    const parent = await start("Parent");
+    const child = await start("Child");
+    await pool.query("update agent_sessions set root_id=$1 where id=$2", [parent.sessionId, child.sessionId]);
+    const agent = {
+      ...runtime,
+      limits: {
+        tools: 4,
+        steps: 2,
+        retries: 1,
+        revisions: 1,
+        durationMs: 60000,
+        spend: 0.25,
+        reservation: 0.25,
+      },
+    };
+    await runStep(pool, agent);
+    expect(await transaction(pool, (db) => reserveChild(db, parent.turnId, child.turnId))).toBe(true);
+    await drain(agent);
+    expect((await events(pool, owner, parent.sessionId, 0))?.at(-1)?.kind).toBe("failed");
+    expect(await events(pool, owner, child.sessionId, 0)).toBeUndefined();
+    const result = await pool.query(
+      "select kind from agent_events where turn_id=$1 order by seq desc limit 1",
+      [child.turnId],
+    );
+    expect(result.rows).toEqual([{ kind: "completed" }]);
+  });
+
+  it("keeps family overspend terminal after another in-flight reservation refunds", async () => {
+    const parent = await start("Refund");
+    const child = await start("Overrun");
+    await pool.query(
+      "update agent_turns set scheduled_at=clock_timestamp()+interval '1 minute' where id=$1",
+      [child.turnId],
+    );
+    await pool.query("update agent_sessions set root_id=$1 where id=$2", [parent.sessionId, child.sessionId]);
+    const agent: Runtime = {
+      ...runtime,
+      limits: {
+        tools: 4,
+        steps: 8,
+        retries: 1,
+        revisions: 1,
+        durationMs: 60000,
+        spend: 0.5,
+        reservation: 0.25,
+      },
+      decide: async ({ messages }) => {
+        const last = messages.at(-1);
+        if (last?.content === "Refund") {
+          expect(await transaction(pool, (db) => reserveChild(db, parent.turnId, child.turnId))).toBe(true);
+          await runStep(pool, agent);
+          await runStep(pool, agent);
+          return {
+            ...reply("", [{ id: "after", name: "search_products", arguments: "{}" }]),
+            usage: { prompt_tokens: 1, completion_tokens: 1, cost: 0 },
+          };
+        }
+        return { ...reply("Child result"), usage: { prompt_tokens: 1, completion_tokens: 1, cost: 0.6 } };
+      },
+    };
+    await runStep(pool, agent);
+    await drain(agent);
+    const result = await pool.query("select budget,state from agent_turns where id=$1", [parent.turnId]);
+    expect(result.rows[0].budget.remainingSpend).toBe(0);
+    expect(result.rows[0].state.toolCount).toBe(0);
+    expect((await events(pool, owner, parent.sessionId, 0))?.at(-1)?.kind).toBe("failed");
+  });
+});
