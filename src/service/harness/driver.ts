@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { ModelDecision, ModelRequest, Operation } from "./contracts";
 import { capabilities, context, drainInputs } from "./context";
 import type { Observation, Runtime } from "./extension";
-import { applyPlan } from "./plan";
+import { applyPlan, reviewCompletions } from "./plan";
 import { reservedCall, runSchema, type RunState } from "./state";
 import { claim, publish, transition, type Effect, type Lease } from "./store";
 
@@ -79,7 +79,18 @@ async function dispatch(
   )
     return reject("duplicate tool call ID");
   const scope = await capabilities(db, lease, state, runtime);
-  if (!scope.tools.some((tool) => tool.name === call.name)) return reject("tool not allowed");
+  if (!scope.tools.some((tool) => tool.name === call.name)) {
+    if (call.name === "send_message" && !state.plan)
+      return reject("Create a new plan with update_plan first. Give the stage the existing reviewer's document, then send_message with that stageId.");
+    const [resolution] = reviewCompletions(state);
+    if (resolution) {
+      return reject(
+        "Tool unavailable. Check the returned review before dependent work. If satisfactory, call update_plan with " +
+          JSON.stringify(resolution),
+      );
+    }
+    return reject("tool not allowed");
+  }
   const args = validArguments(call.arguments);
   if (args === undefined || !persistable(args)) return reject("invalid JSON");
   if (call.name === "wait_agent" && batch.operations.length !== 1)
@@ -102,8 +113,13 @@ async function dispatch(
 
 async function terminal(db: PoolClient, lease: Lease, state: RunState, runtime: Runtime, effect: Effect) {
   const outcome = (await runtime.extension?.finish(db, lease, state, effect)) ?? effect;
-  if (outcome.kind === "finish")
-    state.history.push({ role: "assistant", content: outcome.text, toolCalls: [] });
+  if (outcome.kind === "fail") state.failed = true;
+  if (outcome.kind === "finish" || outcome.kind === "fail")
+    state.history.push({
+      role: "assistant",
+      content: outcome.text,
+      toolCalls: [],
+    });
   return outcome;
 }
 

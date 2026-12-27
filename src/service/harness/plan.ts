@@ -36,17 +36,30 @@ export function planTool(state: RunState): ModelTool {
   }
   const base = { revision: z.literal(plan.revision) };
   const replacement = revise.extend(base);
-  const schema =
+  // Some tool transports only expose top-level properties to the model.
+  // Keep the action-specific constraints for validators that support unions.
+  const fields = z.strictObject({
+    action: z.enum(["complete", "partial", "revise"]),
+    ...base,
+    stageId: resolve.shape.stageId.optional(),
+    evidence: partial.shape.evidence.optional(),
+    gap: partial.shape.gap.optional(),
+    ...proposal.partial().shape,
+  });
+  const parameters =
     state.goalVersion !== plan.goalVersion
-      ? replacement
-      : z.union([resolve.extend(base), partial.extend(base), replacement]);
+      ? z.toJSONSchema(replacement)
+      : {
+          ...z.toJSONSchema(fields),
+          ...z.toJSONSchema(z.union([resolve.extend(base), partial.extend(base), replacement])),
+        };
   return {
     name: "update_plan",
     description:
       guidance +
       `Pass revision ${plan.revision} unchanged. The server increments it after acceptance. ` +
       "Cite tool call IDs from eligible evidence. For partial work describe the gap.",
-    parameters: z.toJSONSchema(schema),
+    parameters,
   };
 }
 
@@ -75,6 +88,21 @@ export function readyStages(state: RunState) {
   );
 }
 
+export function reviewCompletions(state: RunState) {
+  const ready = readyStages(state);
+  return state.delegations
+    .filter((grant) =>
+      grant.active && Object.hasOwn(state.evidence, grant.callId) &&
+      ready.some((stage) => stage.id === grant.stageId && stage.document === grant.document),
+    )
+    .map((grant) => ({
+      action: "complete",
+      revision: state.plan?.revision,
+      stageId: grant.stageId,
+      evidence: [grant.callId],
+    }));
+}
+
 function sameAssignment(stage: z.infer<typeof assignment>, candidate: z.infer<typeof assignment>) {
   return (
     candidate.id === stage.id &&
@@ -90,16 +118,29 @@ export function applyPlan(state: RunState, raw: unknown) {
   const reject = (error: string) => ({ error, plan: current ?? null });
   if (!persistable(raw)) return reject("invalid plan arguments");
   const parsed = action.safeParse(raw);
-  if (!parsed.success) return reject("invalid plan arguments");
+  if (!parsed.success) {
+    const failure = reject("invalid plan arguments");
+    if (current) return failure;
+    return {
+      ...failure,
+      hint: "No plan exists for this turn. Use only action=create, goal and stages for the latest request. Omit revision entirely.",
+    };
+  }
   const input = parsed.data;
   if (input.action === "create" && current) return reject("plan already exists");
   if (input.action !== "create" && input.revision !== current?.revision)
     return {
       ...reject("wrong revision"),
+      ...(current && {
+        correction: "Recheck the current plan and use this saved revision unchanged.",
+        expectedArguments: { ...input, revision: current.revision },
+      }),
       expectedRevision: current?.revision ?? null,
       receivedRevision: input.revision,
     };
   if (input.action === "create" || input.action === "revise") {
+    if (input.stages.length === 1 && input.stages[0]?.dependsOn.length)
+      return reject("A single stage has no other stages to depend on. Set dependsOn to [].");
     if (!validStages(input.stages)) return reject("duplicate, unknown or cyclic dependency");
     if (current && current.goalVersion === state.goalVersion && input.goal !== current.goal)
       return reject("goal change requires user authorization");
@@ -150,7 +191,13 @@ export function applyPlan(state: RunState, raw: unknown) {
         )
         .flatMap((other) => other.evidence),
     ]);
-    if (input.evidence.some((id) => !eligible.has(id))) return reject("invalid stage evidence");
+    if (input.evidence.some((id) => !eligible.has(id))) {
+      return {
+        ...reject("invalid stage evidence"),
+        stageId: stage.id,
+        eligibleEvidence: Object.fromEntries([...eligible].map((id) => [id, state.evidence[id] ?? []])),
+      };
+    }
     stage.status = input.action === "complete" ? "completed" : "partial";
     stage.evidenceGoalVersion = state.goalVersion;
     stage.evidence = [...new Set(input.evidence)];

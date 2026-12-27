@@ -5,6 +5,17 @@ import { runSchema } from "./state";
 const requirements = { id: "compare", description: "Compare A", criteria: ["verified A"], dependsOn: [] };
 const review = { id: "review", description: "Review B", criteria: ["verified B"], dependsOn: ["compare"] };
 const args = { action: "create", goal: "A and B", stages: [requirements, review] };
+it("explains how to recover from a previous turn's revision without accepting it", () => {
+  const state = runSchema.parse({});
+  expect(applyPlan(state, { ...args, revision: "4" })).toMatchObject({
+    error: "invalid plan arguments",
+    plan: null,
+    hint: expect.stringContaining("Omit revision"),
+  });
+  expect(state.plan).toBeUndefined();
+  expect(applyPlan(state, args)).toMatchObject({ accepted: true, plan: { revision: 1 } });
+});
+
 it("validates dependencies, revisions, current evidence and retained work", () => {
   const state = runSchema.parse({});
   expect(
@@ -17,6 +28,9 @@ it("validates dependencies, revisions, current evidence and retained work", () =
     applyPlan(state, { action: "complete", revision: 1, stageId: "compare", evidence: ["fake"] }),
   ).toHaveProperty("error");
   state.evidence.read = ["A#1"];
+  expect(
+    applyPlan(state, { action: "complete", revision: 1, stageId: "compare", evidence: ["fake"] }),
+  ).toMatchObject({ error: "invalid stage evidence", stageId: "compare", eligibleEvidence: { read: ["A#1"] } });
   expect(
     applyPlan(state, { action: "complete", revision: 1, stageId: "compare", evidence: ["read"] }),
   ).toHaveProperty("accepted", true);
@@ -60,12 +74,20 @@ it("advertises the saved base revision when goal and plan versions diverge", () 
     error: "wrong revision",
     expectedRevision: 1,
     receivedRevision: 2,
+    expectedArguments: { ...args, action: "revise", revision: 1 },
   });
   expect(applyPlan(state, { ...args, action: "revise", revision: 1 })).toMatchObject({
     accepted: true,
     plan: { revision: 2 },
   });
   expect(planTool(state).parameters).toMatchObject({
+    type: "object",
+    properties: {
+      revision: { const: 2 },
+      evidence: { type: "array" },
+      stages: { type: "array" },
+      stageId: { type: "string" },
+    },
     anyOf: Array.from({ length: 3 }, () =>
       expect.objectContaining({
         properties: expect.objectContaining({ revision: expect.objectContaining({ const: 2 }) }),

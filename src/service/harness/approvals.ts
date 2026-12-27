@@ -1,7 +1,7 @@
 import type { Pool, PoolClient } from "pg";
 import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
-import { approvalCard, approvalDecision, approvalResult, handoffDetails } from "../../domain/approval";
+import { approvalCard, approvalDecision, handoffDetails, handoffReceipt } from "../../domain/approval";
 import { advanceHandoff } from "./approval-graph";
 import { deliver, lockFamily, publish, transaction, type Lease } from "./store";
 import { parseArguments } from "./documents";
@@ -177,10 +177,11 @@ export async function recoverApproval(pool: Pool) {
   });
 }
 
-const result = approvalResult.extend({ kind: z.literal("handoff.result") });
-
 export function withApprovals(base?: Extension): Extension {
   return {
+    isReceipt(content) {
+      return handoffReceipt.safeParse(parseArguments(content)).success || base?.isReceipt?.(content) === true;
+    },
     async sweep(pool) {
       await recoverApproval(pool);
       await base?.sweep?.(pool);
@@ -207,7 +208,7 @@ export function withApprovals(base?: Extension): Extension {
       return propose(db, lease, operation);
     },
     async consume(db, lease, state, payload) {
-      const parsed = result.safeParse(payload);
+      const parsed = handoffReceipt.safeParse(payload);
       if (!parsed.success) return base?.consume(db, lease, state, payload);
       const event = parsed.data;
       if (

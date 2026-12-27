@@ -4,9 +4,10 @@ import { z } from "zod";
 import { beforeAll, afterAll, describe, expect, it } from "vitest";
 import { admit, replay, createSession, claim, transition, transaction } from "./store";
 import { children } from "./children";
+import { drainInputs } from "./context";
 import { closeSession } from "./child-directory";
 import { runStep, type Runtime } from "./driver";
-import { documents } from "./documents";
+import { comparisonOrder, documents } from "./documents";
 import { recordedReview, comparePrompt, replacePrompt, summaryPrompt, verifyPrompt } from "./recorded-review";
 import { applyPlan } from "./plan";
 import { runSchema } from "./state";
@@ -62,6 +63,16 @@ async function start() {
   return { sessionId, lease, state, ...result };
 }
 
+it("orders only cited records by the numeric measurements in the source", () => {
+  expect(comparisonOrder(new Set(["A#1"]))).toEqual([]);
+  expect(comparisonOrder(new Set(["A#1", "C#1"]))).toEqual([
+    "Verified source order for the comparison. Fastest to slowest: C, A. Lowest to highest cost: A, C. Use these orders for any comparison.",
+  ]);
+  expect(comparisonOrder(new Set(["C#1", "B#1"]))).toEqual([
+    "Verified source order for the comparison. Fastest to slowest: C, B. Lowest to highest cost: B, C. Use these orders for any comparison.",
+  ]);
+});
+
 describe.skipIf(!connectionString)("session family", () => {
   beforeAll(async () => {
     await pool.query("create schema " + schema);
@@ -75,6 +86,32 @@ describe.skipIf(!connectionString)("session family", () => {
   afterAll(async () => {
     await pool.query("drop schema " + schema + " cascade");
     await pool.end();
+  });
+  it("offers only ready review stages until their prerequisites are complete", async () => {
+    const { sessionId, lease, state } = await start();
+    const first = state.plan?.stages[0];
+    if (!first || !state.plan) throw Error("missing review stage");
+    state.plan.stages.push({ ...first, id: "dependent", document: "A", dependsOn: [first.id] });
+    const offered = async () => {
+      const scope = await transaction(pool, (db) => children.prepare(db, lease, state));
+      return scope.tools.find((entry) => entry.name === "run_agent")?.parameters;
+    };
+    const read = (document: string) =>
+      transaction(pool, (db) =>
+        children.intercept(db, lease, state, {
+          operationId: crypto.randomUUID(),
+          status: "pending",
+          call: { id: "parent-read", name: "read_document", arguments: JSON.stringify({ document }) },
+        }),
+      );
+    expect((await read("B"))?.text).toContain("Invalid or unavailable assignment");
+    expect((await read("A"))?.text).toContain("Invalid or unavailable assignment");
+    expect(await offered()).toBeUndefined();
+    state.delegations = [];
+    expect(await offered()).toMatchObject({ properties: { stageId: { enum: ["review"] } } });
+    first.status = "completed";
+    expect(await offered()).toMatchObject({ properties: { stageId: { enum: ["dependent"] } } });
+    await closeSession(pool, owner, sessionId);
   });
   it("cancels old child work at goal admission, fences its lease and rejects cross-session closure", async () => {
     const { sessionId, lease } = await start();
@@ -131,6 +168,8 @@ describe.skipIf(!connectionString)("session family", () => {
     if (when === "before") expect(await complete()).toBe(true);
     await transition(pool, lease, async (db, current) => {
       current.cursor_seq = 1;
+      const scope = await children.prepare(db, current, state);
+      expect(scope.tools.map((entry) => entry.name)).toContain("wait_agent");
       const status = await children.intercept(db, current, state, {
         operationId: crypto.randomUUID(),
         status: "pending",
@@ -232,6 +271,7 @@ describe.skipIf(!connectionString)("session family", () => {
     const scoped = { task: "review B", document: "B", stageId: "review" };
     expect((await attempt("mismatch", "run_agent", { ...scoped, document: "C" }))?.text).toContain("error");
     expect((await attempt("delegate", "read_document", { document: "C" }))?.text).toContain("error");
+    expect((await attempt("second", "run_agent", scoped))?.text).toContain("error");
     expect((await attempt("delegate", "run_agent", scoped))?.text).toContain("error");
     for (const id of ["__proto__", "prototype", "constructor", "toString"]) {
       expect((await attempt(id, "run_agent", scoped))?.text).toContain("error");
@@ -250,6 +290,46 @@ describe.skipIf(!connectionString)("session family", () => {
       (await attempt("other", "send_message", { childId, stageId: "review", message: "Check C" }))?.text,
     ).toContain("error");
     expect((await pool.query("select from agent_requests where root_id=$1", [sessionId])).rowCount).toBe(1);
+    await closeSession(pool, owner, sessionId);
+  });
+  it("adds missing citations only for evidence used by the finished plan", async () => {
+    const { sessionId, lease, state } = await start();
+    const child = await claim(pool);
+    if (!child) throw Error("no reviewer");
+    await transition(pool, child, async (db, current) => {
+      current.cursor_seq = current.input_seq;
+      return children.finish(db, current, runSchema.parse({ evidence: { proof: ["B#1"] } }), {
+        kind: "finish",
+        text: "B evidence",
+      });
+    });
+    state.evidence = { delegate: ["B#1"], unrelated: ["C#1"] };
+    expect(applyPlan(state, {
+      action: "complete", revision: 1, stageId: "review", evidence: ["delegate"],
+    })).toHaveProperty("accepted", true);
+    const finish = (text: string) =>
+      transaction(pool, (db) => children.finish(db, lease, state, { kind: "finish", text }));
+    expect(await finish("Reviewed")).toEqual({ kind: "finish", text: "Reviewed (B §1)" });
+    expect(await finish("Reviewed B §1")).toEqual({ kind: "finish", text: "Reviewed B §1" });
+    const steering = await admit(pool, owner, {
+      sessionId,
+      requestId: crypto.randomUUID(),
+      lane: "next-step",
+      targetTurnId: lease.id,
+      text: replacePrompt,
+      changeGoal: true,
+    });
+    if ("error" in steering) throw Error("steering rejected");
+    await transaction(pool, (db) =>
+      drainInputs(
+        db,
+        { ...lease, goal_version: 2, cursor_seq: steering.seq - 1, input_seq: steering.seq },
+        state,
+        { ...documents, extension: children, decide: async () => { throw Error("Unexpected model call"); } },
+      ),
+    );
+    expect(state.plan?.stages[0]?.citations).toEqual([]);
+    expect(await finish("Revised")).toEqual({ kind: "finish", text: "Revised" });
     await closeSession(pool, owner, sessionId);
   });
   it("binds evidence to the assignment when the same goal and stage ID are reused", async () => {
@@ -358,6 +438,11 @@ describe.skipIf(!connectionString)("session family", () => {
         "select text from agent_events where session_id=$1 and kind='completed' order by seq",
         [sessionId],
       );
+      const retained = await restarted.query(
+        "select state->'plan'->'stages'->0->'citations' as citations, state->'evidence' ? 'source-A' as eligible from agent_turns where id=$1",
+        [first.turnId],
+      );
+      expect(retained.rows).toEqual([{ citations: ["A#1"], eligible: false }]);
       expect(answers.rows).toHaveLength(2);
       expect(answers.rows[0]?.text).toContain("A §1");
       expect(answers.rows[0]?.text).toContain("C §1");

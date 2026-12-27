@@ -11,6 +11,7 @@ export type Observation = {
 
 export type Extension = {
   sweep?(pool: Pool): Promise<void>;
+  isReceipt?(runtimeContent: string): boolean;
   prepare(
     db: PoolClient,
     lease: Lease,
