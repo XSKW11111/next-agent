@@ -1,7 +1,9 @@
 import { expect, test, vi } from "vitest";
-import { GET, POST } from "./sessions/[id]/messages/route";
+import { DELETE, GET, POST } from "./sessions/[id]/messages/route";
 import { admit, events } from "@/service/harness/store";
 
+import { closeSession } from "@/service/harness/child-directory";
+vi.mock("@/service/harness/child-directory", () => ({ closeSession: vi.fn() }));
 vi.mock("@/infra/agent-pool", () => ({ agentPool: () => ({}) }));
 vi.mock("@/service/harness/store", () => ({ admit: vi.fn(), events: vi.fn() }));
 
@@ -45,6 +47,28 @@ test("replay checks the owner before returning public events", async () => {
   vi.mocked(events).mockResolvedValueOnce(undefined);
   expect((await GET(new Request(url + "?after=4", { headers: { cookie } }), context)).status).toBe(404);
   expect(events).toHaveBeenCalledWith({}, expect.any(String), id, 4);
+});
+
+test("streams authorized progress from the requested cursor and releases on disconnect", async () => {
+  vi.mocked(events).mockResolvedValueOnce([{ turnId, seq: 5, kind: "progress", text: "Reviewing" }]);
+  const request = new Request(url + "?after=4", { headers: { cookie, accept: "text/event-stream" } });
+  const response = await GET(request, context);
+  expect(response.headers.get("content-type")).toBe("text/event-stream");
+  const reader = response.body?.getReader();
+  expect(new TextDecoder().decode((await reader?.read())?.value)).toBe(
+    'id: 5\ndata: {"events":[{"turnId":"' + turnId + '","seq":5,"kind":"progress","text":"Reviewing"}]}\n\n',
+  );
+  await reader?.cancel();
+});
+
+test("only an authorized root session can close a family", async () => {
+  expect((await DELETE(new Request(url, { method: "DELETE" }), context)).status).toBe(404);
+  expect(closeSession).not.toHaveBeenCalled();
+  vi.mocked(closeSession).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  const request = new Request(url, { method: "DELETE", headers: { cookie } });
+  expect((await DELETE(request, context)).status).toBe(404);
+  expect((await DELETE(request, context)).status).toBe(204);
+  expect(closeSession).toHaveBeenCalledWith({}, expect.stringMatching(/^[0-9a-f]{64}$/), id);
 });
 
 test.each(["hello\u0000", "hello\ud800"])("invalid database text fails before admission", async (text) => {

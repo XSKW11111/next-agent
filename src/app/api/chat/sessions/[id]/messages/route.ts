@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { agentPool } from "@/infra/agent-pool";
+import { closeSession } from "@/service/harness/child-directory";
 import { admit, events } from "@/service/harness/store";
 import { ownerHash } from "../../../session-ownership";
 
@@ -63,5 +64,44 @@ export async function GET(request: Request, context: Context) {
   if (!after.success) return invalid();
   const batch = await events(agentPool(), owner, id, after.data);
   if (batch === undefined) return missing();
+  if (request.headers.get("accept") === "text/event-stream") {
+    let position = after.data;
+    let first = true;
+    let stopped = false;
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const current = first ? batch : await events(agentPool(), owner, id, position);
+        first = false;
+        if (stopped || request.signal.aborted || !current) {
+          if (!stopped) controller.close();
+          return;
+        }
+        position = current.at(-1)?.seq ?? position;
+        controller.enqueue(
+          encoder.encode(`id: ${position}\ndata: ${JSON.stringify({ events: current })}\n\n`),
+        );
+        if (current.length < 200) await new Promise((resolve) => setTimeout(resolve, 750));
+      },
+      cancel() {
+        stopped = true;
+      },
+    });
+    return new Response(stream, {
+      headers: {
+        "content-type": "text/event-stream",
+        "cache-control": "private, no-store",
+        "x-accel-buffering": "no",
+      },
+    });
+  }
   return Response.json({ events: batch }, { headers: { "cache-control": "private, no-store" } });
+}
+
+export async function DELETE(request: Request, context: Context) {
+  const { id } = await context.params;
+  if (!z.uuid().safeParse(id).success) return invalid();
+  const owner = ownerHash(request, id);
+  if (!owner || !(await closeSession(agentPool(), owner, id))) return missing();
+  return new Response(null, { status: 204 });
 }

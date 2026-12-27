@@ -1,0 +1,326 @@
+import { readFile } from "node:fs/promises";
+import { Pool } from "pg";
+import { z } from "zod";
+import { beforeAll, afterAll, describe, expect, it } from "vitest";
+import { admit, createSession, claim, transition, transaction } from "./store";
+import { children } from "./children";
+import { closeSession } from "./child-directory";
+import { runStep, type Runtime } from "./driver";
+import { documents } from "./documents";
+import { recordedReview, comparePrompt, replacePrompt, summaryPrompt, verifyPrompt } from "./recorded-review";
+import { runSchema } from "./state";
+
+const schema = "child_" + crypto.randomUUID().replaceAll("-", "");
+const connectionString = process.env.AGENT_TEST_DATABASE_URL;
+const pool = new Pool({ connectionString, options: "-c search_path=" + schema });
+const owner = "a".repeat(64);
+
+async function start() {
+  const sessionId = crypto.randomUUID();
+  await createSession(pool, sessionId, owner);
+  await admit(pool, owner, { sessionId, lane: "next-turn", requestId: crypto.randomUUID(), text: "compare" });
+  const lease = await claim(pool);
+  if (!lease) throw Error("no parent");
+  const state = runSchema.parse({
+    plan: {
+      revision: 1,
+      goalVersion: 1,
+      goal: "compare",
+      stages: [
+        {
+          id: "review",
+          description: "Review B",
+          criteria: ["citation"],
+          dependsOn: [],
+          status: "pending",
+          evidence: [],
+        },
+      ],
+    },
+  });
+  const operationId = crypto.randomUUID();
+  const run = {
+    operationId,
+    status: "pending",
+    call: {
+      id: "delegate",
+      name: "run_agent",
+      arguments: JSON.stringify({ stageId: "review", task: "Read B", document: "B" }),
+    },
+  } as const;
+  const result = await transaction(pool, async (db) => {
+    const receipt = await children.intercept(db, lease, state, run);
+    if (!receipt) throw Error("missing receipt");
+    expect(await children.intercept(db, lease, state, run)).toEqual(receipt);
+    return z
+      .object({ accepted: z.literal(true), childId: z.uuid(), requestId: z.uuid() })
+      .parse(JSON.parse(receipt.text));
+  });
+  expect(result).toEqual({ accepted: true, childId: expect.any(String), requestId: expect.any(String) });
+  return { sessionId, lease, state, ...result };
+}
+
+describe.skipIf(!connectionString)("session family", () => {
+  beforeAll(async () => {
+    await pool.query("create schema " + schema);
+    for (const file of [
+      "20261227000000_agent",
+      "20261227000050_agent_budget",
+      "20261227000100_agent_children",
+    ])
+      await pool.query(await readFile("supabase/migrations/" + file + ".sql", "utf8"));
+  });
+  afterAll(async () => {
+    await pool.query("drop schema " + schema + " cascade");
+    await pool.end();
+  });
+  it("cancels old child work at goal admission, fences its lease and rejects cross-session closure", async () => {
+    const { sessionId, lease } = await start();
+    const child = await claim(pool);
+    if (!child) throw Error("no child");
+    expect(await closeSession(pool, "b".repeat(64), sessionId)).toBe(false);
+    await admit(pool, owner, {
+      sessionId,
+      lane: "next-step",
+      targetTurnId: lease.id,
+      requestId: crypto.randomUUID(),
+      text: "Use C instead",
+      changeGoal: true,
+    });
+    expect(await transition(pool, child, () => ({ kind: "finish", text: "late" }))).toBe(false);
+    expect(
+      (await pool.query("select outcome from agent_requests where parent_turn=$1", [lease.id])).rows,
+    ).toEqual([{ outcome: "cancelled" }]);
+    expect(await closeSession(pool, owner, sessionId)).toBe(true);
+    expect(await closeSession(pool, owner, sessionId)).toBe(true);
+    expect(
+      (await pool.query("select from agent_sessions where root_id=$1 and not closed", [sessionId])).rowCount,
+    ).toBe(0);
+  });
+  it.each(["before", "after"])("pairs the wait once if delivery comes %s parking", async (when) => {
+    const { sessionId, lease, state, requestId, childId } = await start();
+    const child = await claim(pool);
+    if (!child) throw Error("no reviewer");
+    const complete = () =>
+      transition(pool, child, async (db, current) => {
+        current.cursor_seq = current.input_seq;
+        const scoped = await children.prepare(db, current, runSchema.parse({}));
+        expect(scoped.tools.map((tool) => tool.name)).toEqual(["read_document"]);
+        const scopedState = runSchema.parse({ evidence: { citation: ["B#1"] } });
+        const read = async (document: string) =>
+          children.intercept(db, current, scopedState, {
+            operationId: crypto.randomUUID(),
+            status: "pending",
+            call: { id: "read", name: "read_document", arguments: JSON.stringify({ document }) },
+          });
+        expect((await read("A"))?.evidenceRefs).toEqual([]);
+        expect((await read("B"))?.evidenceRefs).toEqual(["B#1"]);
+        return children.finish(db, current, scopedState, { kind: "finish", text: "Birch citation" });
+      });
+    if (when === "before") expect(await complete()).toBe(true);
+    await transition(pool, lease, async (db, current) => {
+      current.cursor_seq = 1;
+      const status = await children.intercept(db, current, state, {
+        operationId: crypto.randomUUID(),
+        status: "pending",
+        call: { id: "wait", name: "wait_agent", arguments: JSON.stringify({ requestId }) },
+      });
+      expect(status?.text).toBe(
+        JSON.stringify({ requestId, status: when === "before" ? "completed" : "waiting" }),
+      );
+      return status?.parkFor ? { kind: "park", requestId } : { kind: "yield" };
+    });
+    if (when === "after") {
+      expect(await claim(pool)).toBeUndefined();
+      expect(await complete()).toBe(true);
+    }
+    expect(await complete()).toBe(false);
+    const parent = await claim(pool);
+    expect(parent?.id).toBe(lease.id);
+    expect(parent?.input_seq).toBe(2);
+    expect(
+      (
+        await pool.query("select payload->>'kind' as kind from agent_inbox where turn_id=$1 order by seq", [
+          lease.id,
+        ])
+      ).rows,
+    ).toEqual([{ kind: "user" }, { kind: "child.result" }]);
+    expect(await closeSession(pool, owner, childId)).toBe(false);
+    await closeSession(pool, owner, sessionId);
+  });
+  it("serializes busy sends, refuses cross-session handles, and closes each pending request once", async () => {
+    const { sessionId, lease, state, childId } = await start();
+    const running = await claim(pool);
+    if (!running) throw Error("no reviewer");
+    const invoke = (name: string, args: unknown) =>
+      transaction(pool, (db) =>
+        children.intercept(db, lease, state, {
+          operationId: crypto.randomUUID(),
+          status: "pending",
+          call: { id: "next", name, arguments: JSON.stringify(args) },
+        }),
+      );
+    expect(
+      (await invoke("send_message", { childId: crypto.randomUUID(), message: "forged" }))?.text,
+    ).toContain("error");
+    expect((await invoke("send_message", { childId, message: "bad\u0000assignment" }))?.text).toContain(
+      "error",
+    );
+    expect((await invoke("send_message", { childId, message: "check again" }))?.text).toContain("accepted");
+    expect(
+      (await pool.query("select status from agent_turns where session_id=$1 order by position", [childId]))
+        .rows,
+    ).toEqual([{ status: "running" }, { status: "queued" }]);
+    expect(await claim(pool)).toBeUndefined();
+    for (let i = 0; i < 2; i++) expect((await invoke("close_agent", { childId }))?.text).toContain("closed");
+    expect((await invoke("send_message", { childId, message: "late" }))?.text).toContain("error");
+    expect(
+      (await pool.query("select outcome from agent_requests where child_id=$1", [childId])).rows,
+    ).toEqual([{ outcome: "cancelled" }, { outcome: "cancelled" }]);
+    expect(
+      (
+        await pool.query("select from agent_inbox where turn_id=$1 and payload->>'kind'='child.result'", [
+          lease.id,
+        ])
+      ).rowCount,
+    ).toBe(2);
+    expect(await transition(pool, running, () => ({ kind: "finish", text: "late" }))).toBe(false);
+    await closeSession(pool, owner, sessionId);
+  });
+  it("reserves shared work before admission and rolls back the complete assignment on denial", async () => {
+    const { sessionId, lease, state } = await start();
+    await pool.query("update agent_turns set budget=jsonb_set(budget,'{remainingSpend}','0') where id=$1", [
+      lease.id,
+    ]);
+    const denied = await transaction(pool, (db) =>
+      children.intercept(db, lease, state, {
+        operationId: crypto.randomUUID(),
+        status: "pending",
+        call: {
+          id: "over",
+          name: "run_agent",
+          arguments: JSON.stringify({ stageId: "review", task: "read another", document: "A" }),
+        },
+      }),
+    );
+    expect(denied?.text).toContain("error");
+    expect((await pool.query("select from agent_sessions where root_id=$1", [sessionId])).rowCount).toBe(2);
+    expect((await pool.query("select from agent_requests where root_id=$1", [sessionId])).rowCount).toBe(1);
+    await closeSession(pool, owner, sessionId);
+  });
+  it("revises a delegated comparison in flight, recovers a delivered result and restores the expired reviewer", async () => {
+    const sessionId = crypto.randomUUID();
+    await createSession(pool, sessionId, owner);
+    const first = await admit(pool, owner, {
+      sessionId,
+      lane: "next-turn",
+      requestId: crypto.randomUUID(),
+      text: comparePrompt,
+    });
+    if ("error" in first) throw Error("admission rejected");
+    let steered = false;
+    const requests: string[] = [];
+    const runtime: Runtime = {
+      ...documents,
+      extension: children,
+      async decide(request) {
+        const system = request.messages[0]?.content ?? "";
+        requests.push(system);
+        if (!steered && system.includes("independent reviewer of B")) {
+          steered = true;
+          await admit(pool, owner, {
+            sessionId,
+            lane: "next-step",
+            targetTurnId: first.turnId,
+            requestId: crypto.randomUUID(),
+            text: replacePrompt,
+            changeGoal: true,
+          });
+          await admit(pool, owner, {
+            sessionId,
+            lane: "next-turn",
+            requestId: crypto.randomUUID(),
+            text: summaryPrompt,
+          });
+        }
+        const decision = recordedReview(request);
+        if (!decision) throw Error("fixture does not recognize this request");
+        return decision;
+      },
+    };
+    for (let i = 0; i < 75; i++) {
+      if (!(await runStep(pool, runtime))) break;
+      if (
+        (await pool.query("select from agent_requests where root_id=$1 and outcome='completed'", [sessionId]))
+          .rowCount
+      )
+        break;
+    }
+    expect(steered).toBe(true);
+    expect(
+      (
+        await pool.query(
+          "select assignment,outcome from agent_requests where root_id=$1 order by assignment",
+          [sessionId],
+        )
+      ).rows,
+    ).toEqual([
+      { assignment: "B", outcome: "cancelled" },
+      { assignment: "C", outcome: "completed" },
+    ]);
+    const restarted = new Pool({ connectionString, options: "-c search_path=" + schema });
+    async function drain() {
+      for (let i = 0; i < 50; i++) if (!(await runStep(restarted, runtime))) return;
+      throw Error("did not drain");
+    }
+    try {
+      await drain();
+      const answers = await restarted.query(
+        "select text from agent_events where session_id=$1 and kind='completed' order by seq",
+        [sessionId],
+      );
+      expect(answers.rows).toHaveLength(2);
+      expect(answers.rows[0]?.text).toContain("A §1");
+      expect(answers.rows[0]?.text).toContain("C §1");
+      expect(answers.rows[1]?.text).toEqual(answers.rows[0]?.text);
+      await restarted.query("update agent_children set expires_at=clock_timestamp() where root_id=$1", [
+        sessionId,
+      ]);
+      await children.sweep?.(restarted);
+      expect(
+        (
+          await restarted.query("select from agent_children where root_id=$1 and expired_at is not null", [
+            sessionId,
+          ])
+        ).rowCount,
+      ).toBe(2);
+      await admit(restarted, owner, {
+        sessionId,
+        lane: "next-turn",
+        requestId: crypto.randomUUID(),
+        text: verifyPrompt,
+      });
+      await drain();
+      expect(
+        requests.some((prompt) => prompt.includes("independent reviewer of C") && prompt.includes("C §1")),
+      ).toBe(true);
+      expect(
+        (
+          await restarted.query(
+            "select count(distinct child_id)::int as sessions,count(distinct parent_turn)::int as turns from agent_requests where root_id=$1 and outcome='completed'",
+            [sessionId],
+          )
+        ).rows,
+      ).toEqual([{ sessions: 1, turns: 2 }]);
+      const inbox = await restarted.query(
+        "select turn_id from agent_inbox where session_id=$1 and payload->>'kind'='child.result'",
+        [sessionId],
+      );
+      expect(inbox.rows).toHaveLength(2);
+      expect(new Set(inbox.rows.map((row) => row.turn_id)).size).toBe(2);
+    } finally {
+      await closeSession(pool, owner, sessionId);
+      await restarted.end();
+    }
+  });
+});
