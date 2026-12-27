@@ -4,10 +4,10 @@ import type {
   SupportTurnTraceOutput,
   SupportTurnTracePriorTurn,
   SupportTurnTraceTimezone,
-} from "../../domain/support-turn-trace";
-import type { LocalTimezone } from "../../domain/session";
+} from "@/domain/support-turn-trace";
+import type { LocalTimezone } from "@/domain/session";
 import type { TurnCompletion } from "../agent/support-turn";
-import type { StoredSupportMessage } from "../turn/prior-messages";
+import type { StoredSupportMessage } from "@/service/turn/prior-messages";
 
 export function buildTraceInput(input: {
   readonly systemPrompt: string;

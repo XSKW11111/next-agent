@@ -1,7 +1,7 @@
 import { z } from "zod";
-import { parseSession, type LocalTimezone } from "../../../../domain/session";
+import { parseSession, type LocalTimezone } from "@/domain/session";
 import { currentChatRuntime, type ChatRuntime } from "../runtime";
-import { ownerForNewSession } from "../session-ownership";
+import { ownerForNewSession } from "@/app/api/chat/session-ownership";
 
 const createSessionBodySchema = z.strictObject({
   timezone: z.string().optional(),

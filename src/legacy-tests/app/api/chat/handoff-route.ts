@@ -1,12 +1,12 @@
 import { z } from "zod";
-import { sessionIdSchema } from "../../../domain/session";
+import { sessionIdSchema } from "@/domain/session";
 import {
   cancelHandoff,
   confirmHandoff,
   type HandoffDecision,
-} from "../../../service/business/handoff/handoff";
+} from "@/service/business/handoff/handoff";
 import type { ChatRuntime } from "./runtime";
-import { ownerHash } from "./session-ownership";
+import { ownerHash } from "@/app/api/chat/session-ownership";
 
 type HandoffContext = {
   params: Promise<{ id: string; proposalId: string }>;

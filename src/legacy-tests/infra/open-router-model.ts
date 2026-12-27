@@ -1,7 +1,7 @@
 import { getEncoding } from "js-tiktoken";
 import { z } from "zod";
-import type { AgentConfig } from "./agent-config";
-import type { ScriptedModel, ScriptedReply, SupportMessage } from "@/service/agent/support-turn";
+import type { AgentConfig } from "@/infra/agent-config";
+import type { ScriptedModel, ScriptedReply, SupportMessage } from "@/legacy-tests/service/agent/support-turn";
 
 // cl100k_base is our count. DeepSeek's tokenizer can disagree, and the hard budget stays below the window so that gap is slack.
 const contextEncoder = getEncoding("cl100k_base");

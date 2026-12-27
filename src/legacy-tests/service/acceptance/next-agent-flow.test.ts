@@ -1,14 +1,14 @@
 import { expect, test } from "vitest";
-import type { Proposal, SupportCase } from "../../domain/handoff";
-import { orderNumberSchema } from "../../domain/order";
-import { parseSession, type SessionId } from "../../domain/session";
+import type { Proposal, SupportCase } from "@/domain/handoff";
+import { orderNumberSchema } from "@/domain/order";
+import { parseSession, type SessionId } from "@/domain/session";
 import type { ScriptedModel, SupportTurnDependencies } from "../agent/support-turn";
-import { confirmHandoff, type ProposalStore } from "../business/handoff/handoff";
-import type { OrderCatalog, OrderStreakStore } from "../business/order/lookup-order";
-import type { EarlyRisersCodeStore } from "../business/promotion/claim-early-risers";
-import type { ProductSearchDependencies } from "../business/product/search-products";
-import { gradeCase } from "../eval/grade-case";
-import type { MessageStore, SequenceUpdate, TurnMessage } from "../turn/message-store";
+import { confirmHandoff, type ProposalStore } from "@/service/business/handoff/handoff";
+import type { OrderCatalog, OrderStreakStore } from "@/service/business/order/lookup-order";
+import type { EarlyRisersCodeStore } from "@/service/business/promotion/claim-early-risers";
+import type { ProductSearchDependencies } from "@/service/business/product/search-products";
+import { gradeCase } from "@/service/eval/grade-case";
+import type { MessageStore, SequenceUpdate, TurnMessage } from "@/service/turn/message-store";
 import { submitTurn } from "../turn/submit-turn";
 
 const sessionId = "11111111-1111-4111-8111-111111111111";

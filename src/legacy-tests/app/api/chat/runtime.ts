@@ -1,10 +1,10 @@
 import type { AgentConfig } from "@/infra/agent-config";
-import { liveChatRuntime } from "@/infra/live-runtime";
-import type { Session, SessionId } from "../../../domain/session";
+import { liveChatRuntime } from "@/legacy-tests/infra/live-runtime";
+import type { Session, SessionId } from "@/domain/session";
 import type { ScriptedModel, SupportTurnDependencies } from "../../../service/agent/support-turn";
-import type { ProposalStore } from "../../../service/business/handoff/handoff";
-import type { ToolCardStore } from "../../../service/tool/customer-tool-cards";
-import type { MessageStore } from "../../../service/turn/message-store";
+import type { ProposalStore } from "@/service/business/handoff/handoff";
+import type { ToolCardStore } from "@/service/tool/customer-tool-cards";
+import type { MessageStore } from "@/service/turn/message-store";
 import type { TurnTracingSession } from "../../../service/turn/submit-traced-turn";
 
 export type SessionStore = {

@@ -32,6 +32,8 @@
     "next-env.d.ts",
     "src/**/*.ts",
     "scripts/agent-worker.ts",
+    "scripts/live-eval.ts",
+    "scripts/inspect-turn.ts",
     "src/**/*.tsx",
     "scripts/local-load/**/*.ts",
     "vitest.config.ts",

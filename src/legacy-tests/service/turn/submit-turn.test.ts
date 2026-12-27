@@ -1,13 +1,13 @@
 import { expect, test } from "vitest";
-import { parse, type Parsed } from "../../domain/parse";
-import { sessionIdSchema, type Session, type SessionId, type UnmatchedOrderStreak } from "../../domain/session";
-import { parseTurn } from "../../domain/turn";
-import type { ProposalStore } from "../business/handoff/handoff";
-import type { OrderCatalog, OrderStreakStore } from "../business/order/lookup-order";
-import type { ProductSearchDependencies } from "../business/product/search-products";
-import type { EarlyRisersCodeStore } from "../business/promotion/claim-early-risers";
+import { parse, type Parsed } from "@/domain/parse";
+import { sessionIdSchema, type Session, type SessionId, type UnmatchedOrderStreak } from "@/domain/session";
+import { parseTurn } from "@/domain/turn";
+import type { ProposalStore } from "@/service/business/handoff/handoff";
+import type { OrderCatalog, OrderStreakStore } from "@/service/business/order/lookup-order";
+import type { ProductSearchDependencies } from "@/service/business/product/search-products";
+import type { EarlyRisersCodeStore } from "@/service/business/promotion/claim-early-risers";
 import type { ScriptedModel, SupportMessage, SupportTurnDependencies } from "../agent/support-turn";
-import type { MessageStore, SequenceUpdate, TurnMessage } from "./message-store";
+import type { MessageStore, SequenceUpdate, TurnMessage } from "@/service/turn/message-store";
 import { submitTurn } from "./submit-turn";
 
 const sessionId = "11111111-1111-4111-8111-111111111111";

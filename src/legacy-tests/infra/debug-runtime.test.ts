@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
-import { orderEmailSchema } from "../domain/order";
-import { parse } from "../domain/parse";
+import { orderEmailSchema } from "@/domain/order";
+import { parse } from "@/domain/parse";
 import { debugChatRuntimeForTests } from "./debug-runtime";
 
 const validEnv = {

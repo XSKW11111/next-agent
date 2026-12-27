@@ -202,6 +202,9 @@ describe.skipIf(!connectionString)("step recovery", () => {
     expect(ids).toHaveLength(3);
     expect(ids[0]).not.toEqual(ids[1]);
     expect(ids[1]).toEqual(ids[2]);
+    const saved = await pool.query("select state from agent_turns where id=$1", [turnId]);
+    const state = runSchema.parse(z.object({ state: z.unknown() }).parse(saved.rows[0]).state);
+    expect(state.journal[0]?.operations.map((entry) => entry.attempts)).toEqual([1, 2]);
     expect((await events(pool, owner, sessionId, 0))?.filter((e) => e.kind === "completed")).toHaveLength(1);
   });
   it("aborts an in-flight decision on steering and omits outdated dispatch", async () => {
@@ -335,5 +338,23 @@ describe.skipIf(!connectionString)("step recovery", () => {
     expect(result.rows[0].budget.remainingSpend).toBe(0);
     expect(result.rows[0].state.toolCount).toBe(0);
     expect((await events(pool, owner, parent.sessionId, 0))?.at(-1)?.kind).toBe("failed");
+  });
+
+  it("renews only the current live lease while a slow model is still working", async () => {
+    const { turnId } = await start("Slow generation");
+    await runStep(pool, runtime);
+    await runStep(pool, {
+      ...runtime,
+      async decide() {
+        await pool.query("update agent_turns set lease_until = clock_timestamp() + interval '1 second' where id=$1", [turnId]);
+        await pool.query("select pg_sleep(1.3)");
+        const competing = await claim(pool);
+        return reply(competing ? "lost" : "held");
+      },
+    });
+    const result = await pool.query("select state from agent_turns where id=$1", [turnId]);
+    const state = runSchema.parse(result.rows[0].state);
+    expect(state.journal.at(-1)?.message.content).toBe("held");
+    await drain(runtime);
   });
 });
