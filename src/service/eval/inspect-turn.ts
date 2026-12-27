@@ -1,0 +1,98 @@
+import { z } from "zod";
+import type { RunState } from "../harness/state";
+
+const usage = z.object({
+  prompt_tokens: z.int().nonnegative(),
+  completion_tokens: z.int().nonnegative(),
+  cost: z.number().nonnegative().optional(),
+});
+
+export function sumKnown(values: readonly (number | null)[]) {
+  return values.length && values.every((value) => value !== null)
+    ? values.reduce((sum, value) => sum + value, 0)
+    : null;
+}
+
+// Compare the same tool and wire arguments within one decision chain. A
+// customer's repeated request on a later turn starts a new chain.
+export function inspectTurn(state: RunState) {
+  let duplicateActions = 0;
+  const seen = new Set<string>();
+  const decisions = state.journal.map((batch) => {
+    const parsed = usage.safeParse(batch.usage).data;
+    const actions = batch.operations.map((operation, index) => {
+      const call = batch.message.toolCalls[index];
+      const paired =
+        operation.status === "done" &&
+        call?.id === operation.call.id &&
+        call.name === operation.call.name &&
+        call.arguments === operation.call.arguments;
+      const key = JSON.stringify([batch.inputSeq, operation.call.name, operation.call.arguments]);
+      if (operation.attempts > 0 || (operation.status === "done" && !batch.superseded)) {
+        if (seen.has(key)) duplicateActions++;
+        seen.add(key);
+      }
+      return {
+        name: /^[A-Za-z0-9_-]{1,64}$/.test(operation.call.name) ? operation.call.name : "invalid",
+        status: operation.status,
+        attempts: operation.attempts,
+        paired,
+      };
+    });
+    return {
+      elapsedMs: batch.elapsedMs,
+      superseded: batch.superseded,
+      actions,
+      tokens: parsed ? parsed.prompt_tokens + parsed.completion_tokens : null,
+      costUsd: parsed?.cost ?? null,
+    };
+  });
+  return {
+    goalVersion: state.goalVersion,
+    revision: state.plan?.revision,
+    retries: state.retries,
+    duplicateActions,
+    tokens: state.retries ? null : sumKnown(decisions.map((row) => row.tokens)),
+    costUsd: state.retries ? null : sumKnown(decisions.map((row) => row.costUsd)),
+    decisions,
+  };
+}
+
+export const trialSchema = z.strictObject({
+  key: z.string().trim().min(1),
+  completed: z.boolean(),
+  duplicateActions: z.int().nonnegative(),
+  latencyMs: z.number().nonnegative().nullable(),
+  tokens: z.int().nonnegative().nullable(),
+  costUsd: z.number().nonnegative().nullable(),
+});
+export type Trial = z.infer<typeof trialSchema>;
+
+export function summarize(rows: readonly Trial[]) {
+  function measure(field: "latencyMs" | "tokens" | "costUsd") {
+    const values = rows.map((row) => row[field]).filter((value) => value !== null);
+    return { total: sumKnown(values), known: values.length };
+  }
+  return {
+    trials: rows.length,
+    completed: rows.filter((row) => row.completed).length,
+    duplicateActions: rows.reduce((sum, row) => sum + row.duplicateActions, 0),
+    latencyMs: measure("latencyMs"),
+    tokens: measure("tokens"),
+    costUsd: measure("costUsd"),
+  };
+}
+
+export function compareTrials(before: unknown, after: unknown) {
+  const trials = z.array(trialSchema).min(1);
+  const baseline = trials.parse(before),
+    candidate = trials.parse(after);
+  const keys = new Set(baseline.map((row) => row.key));
+  if (
+    keys.size !== baseline.length ||
+    candidate.length !== baseline.length ||
+    candidate.some((row) => !keys.delete(row.key))
+  )
+    throw Error("Expected identical unique case and trial keys");
+  return { baseline: summarize(baseline), candidate: summarize(candidate) };
+}

@@ -1,0 +1,69 @@
+import { expect, it } from "vitest";
+import { runSchema } from "../harness/state";
+import { inspectTurn, compareTrials } from "./inspect-turn";
+
+const call = { name: "lookup_order", arguments: '{"email":"private@example.com"}' };
+const decision = {
+  message: {
+    role: "assistant",
+    content: "private draft",
+    toolCalls: [
+      { ...call, id: "first" },
+      { ...call, id: "second" },
+    ],
+  },
+  operations: ["first", "second"].map((id) => ({
+    call: { ...call, id },
+    operationId: crypto.randomUUID(),
+    status: "done",
+    result: '{"secret":"abc"}',
+    attempts: 1,
+  })),
+  inputSeq: 1,
+  goalVersion: 1,
+  superseded: false,
+  elapsedMs: 27,
+  usage: { prompt_tokens: 21, completion_tokens: 4, cost: 0.01 },
+};
+it("projects paired actions and retries without exposing arguments, results or drafts", () => {
+  const trace = inspectTurn(runSchema.parse({ journal: [decision] }));
+  expect(trace).toMatchObject({
+    duplicateActions: 1,
+    tokens: 25,
+    costUsd: 0.01,
+    decisions: [
+      {
+        elapsedMs: 27,
+        actions: [
+          { name: "lookup_order", paired: true },
+          { name: "lookup_order", paired: true },
+        ],
+      },
+    ],
+  });
+  expect(JSON.stringify(trace)).not.toMatch(/private|secret/);
+  expect(
+    inspectTurn(runSchema.parse({ journal: [decision, { ...decision, usage: undefined }] })),
+  ).toMatchObject({ tokens: null, costUsd: null });
+});
+it("requires the same case and trial keys and reports known denominators", () => {
+  const a = {
+    key: "found/1",
+    completed: true,
+    duplicateActions: 1,
+    latencyMs: 50,
+    tokens: null,
+    costUsd: null,
+  };
+  const b = { key: "miss/1", completed: false, duplicateActions: 0, latencyMs: 30, tokens: 20, costUsd: 0 };
+  expect(compareTrials([a, b], [b, a]).candidate).toMatchObject({
+    trials: 2,
+    completed: 1,
+    duplicateActions: 1,
+    latencyMs: { total: 80, known: 2 },
+    tokens: { total: 20, known: 1 },
+    costUsd: { total: 0, known: 1 },
+  });
+  expect(() => compareTrials([a], [b])).toThrow();
+  expect(() => compareTrials([a, a], [a, a])).toThrow();
+});
