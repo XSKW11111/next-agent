@@ -9,6 +9,7 @@ import { runSchema } from "./state";
 import type { Runtime } from "./extension";
 import type { ModelToolCall, ModelRequest } from "./contracts";
 import { duplicatePlan, interruptedSearch } from "./baseline";
+import { withApprovals } from "./approvals";
 import { children } from "./children";
 import { closeSession } from "./child-directory";
 import { documents } from "./documents";
@@ -51,6 +52,7 @@ describe.skipIf(!connectionString)("step recovery", () => {
     await pool.query(await readFile("supabase/migrations/20261227000000_agent.sql", "utf8"));
     await pool.query(await readFile("supabase/migrations/20261227000050_agent_budget.sql", "utf8"));
     await pool.query(await readFile("supabase/migrations/20261227000100_agent_children.sql", "utf8"));
+    await pool.query(await readFile("supabase/migrations/20261227000200_agent_approvals.sql", "utf8"));
   });
   afterAll(async () => {
     await pool.query("drop schema " + schema + " cascade");
@@ -87,6 +89,56 @@ describe.skipIf(!connectionString)("step recovery", () => {
       { role: "tool", toolCallId: "second", content: expect.stringContaining("update_plan") },
     ]);
     expect(requests[1]?.messages[0]?.content).toContain('"eligibleEvidence":{}');
+  });
+
+  it("returns prerequisite evidence then the ready delegation without dispatching either forbidden read", async ({ onTestFinished }) => {
+    const { sessionId } = await start("Get a second review after checking the initial source");
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    const requests: ModelRequest[] = [];
+    const reads: string[] = [];
+    const call = (id: string, name: string, args: unknown) => ({ id, name, arguments: JSON.stringify(args) });
+    const decisions = [
+      reply("", [call("plan", "update_plan", {
+        action: "create", goal: "Check records",
+        stages: [
+          { id: "source", document: "C", description: "Read C", assignee: "parent", criteria: ["cost"], dependsOn: [] },
+          { id: "next", document: "A", description: "Review A", assignee: "reviewer", criteria: ["cost"], dependsOn: ["source"] },
+        ],
+      })]),
+      reply("", [call("proof", "read_document", { document: "C" }), call("blocked", "read_document", { document: "A" })]),
+      reply("", [call("done", "update_plan", { action: "complete", revision: 1, stageId: "source", evidence: ["proof"] })]),
+      reply("", [call("hidden", "read_document", { document: "A" })]),
+      reply("Stop here"),
+    ];
+    const agent: Runtime = {
+      ...documents,
+      extension: withApprovals(children),
+      read(input) {
+        reads.push(input.call.id);
+        return documents.read(input);
+      },
+      async decide(request) {
+        const next = decisions[requests.length];
+        requests.push(request);
+        if (!next) throw Error("Unexpected extra decision");
+        return next;
+      },
+    };
+    for (let step = 0; step < 20 && requests.length < decisions.length; step++) await runStep(pool, agent);
+    expect(reads).toEqual(["proof"]);
+    expect(requests[2]?.messages.at(-1)).toMatchObject({ role: "tool", toolCallId: "blocked" });
+    expect(JSON.parse(requests[2]?.messages.at(-1)?.content ?? "{}")).toMatchObject({
+      error: expect.stringContaining("update_plan"),
+      blockedBy: ["source"],
+      expectedArguments: { action: "complete", revision: 1, stageId: "source", evidence: ["proof"] },
+    });
+    expect(requests[3]?.tools.map((tool) => tool.name)).not.toContain("read_document");
+    expect(requests[4]?.messages.at(-1)).toMatchObject({ role: "tool", toolCallId: "hidden" });
+    expect(JSON.parse(requests[4]?.messages.at(-1)?.content ?? "{}")).toMatchObject({
+      readyActions: [{ name: "run_agent", arguments: { stageId: "next", document: "A", task: "Review A" } }],
+    });
   });
 
   it("keeps a replacement delegated and never dispatches a blocked read", async ({ onTestFinished }) => {

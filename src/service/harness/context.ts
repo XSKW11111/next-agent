@@ -136,7 +136,7 @@ export async function capabilities(db: PoolClient, lease: Lease, state: RunState
   const scope = await runtime.extension?.prepare(db, lease, state);
   const tools: ModelTool[] = [...(scope?.tools ?? runtime.tools)];
   if (lease.root_id === lease.session_id) tools.push(planTool(state));
-  return { tools, instructions: [runtime.instructions, scope?.instructions].filter(Boolean).join("\n") };
+  return { ...scope, tools, instructions: [runtime.instructions, scope?.instructions].filter(Boolean).join("\n") };
 }
 
 export function context(

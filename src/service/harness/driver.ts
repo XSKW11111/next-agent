@@ -80,6 +80,8 @@ async function dispatch(
     return reject("duplicate tool call ID");
   const scope = await capabilities(db, lease, state, runtime);
   if (!scope.tools.some((tool) => tool.name === call.name)) {
+    const explanation = scope.refusals?.get(call.name);
+    if (explanation) return { text: explanation, evidenceRefs: [] };
     if (call.name === "send_message" && !state.plan)
       return reject("Create a new plan with update_plan first. Give the stage the existing reviewer's document, then send_message with that stageId.");
     const [resolution] = reviewCompletions(state);

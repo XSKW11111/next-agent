@@ -111,6 +111,30 @@ function reviewWork(
   return { fresh, targets, readable, readyActions, pending };
 }
 
+function delegationRequired(readyActions: ReturnType<typeof reviewWork>["readyActions"]) {
+  return JSON.stringify({
+    error: "Direct read blocked. The plan is ready. Use a matching delegation action now without revising the plan.",
+    readyActions,
+  });
+}
+
+function prerequisiteFeedback(state: RunState, document: string) {
+  const plan = state.plan;
+  if (!plan || plan.goalVersion !== state.goalVersion) return;
+  const completed = new Set(plan.stages.filter((stage) => stage.status === "completed").map((stage) => stage.id));
+  const blockedBy = plan.stages
+    .filter((stage) => stage.document === document && stage.status === "pending")
+    .flatMap((stage) => stage.dependsOn.filter((id) => !completed.has(id)));
+  if (!blockedBy.length) return;
+  const resolution = reviewCompletions(state).find((action) => blockedBy.includes(action.stageId));
+  if (!resolution) return;
+  return JSON.stringify({
+    error: "Read blocked by an unfinished prerequisite. If its evidence is satisfactory, call update_plan with these arguments before dependent work.",
+    blockedBy,
+    expectedArguments: resolution,
+  });
+}
+
 export const children: Extension = {
   async sweep(pool) {
     await pool.query(`update agent_children c set expired_at=clock_timestamp()
@@ -163,6 +187,9 @@ export const children: Extension = {
     if (agents.length) tools.push(closeTool);
     return {
       tools,
+      refusals: !readable.length && readyActions.length
+        ? new Map([["read_document", delegationRequired(readyActions)]])
+        : undefined,
       instructions: [
         ...pending.map(({ requestId }) =>
           "Review in progress. Do independent work or call wait_agent with " + JSON.stringify({ requestId }),
@@ -223,14 +250,10 @@ export const children: Extension = {
       const parsed = read.safeParse(input);
       const { readable, readyActions } = reviewWork(state, await activity(db, lease), await directory(db, lease));
       if (!parsed.success || !readable.includes(parsed.data.document)) {
+        const correction = parsed.success && prerequisiteFeedback(state, parsed.data.document);
+        if (correction) return { text: correction, evidenceRefs: [] };
         if (!readyActions.length) return unavailable;
-        return {
-          text: JSON.stringify({
-            error: "Read blocked. Planning does not send a request. Delegate the requested review before dependent reads.",
-            readyActions,
-          }),
-          evidenceRefs: [],
-        };
+        return { text: delegationRequired(readyActions), evidenceRefs: [] };
       }
     }
     if (name !== "run_agent" && name !== "send_message" && reservedCall(state, operation.call.id))

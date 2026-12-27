@@ -16,7 +16,11 @@ export type Extension = {
     db: PoolClient,
     lease: Lease,
     state: RunState,
-  ): Promise<{ tools: readonly ModelTool[]; instructions: string }>;
+  ): Promise<{
+    tools: readonly ModelTool[];
+    instructions: string;
+    refusals?: ReadonlyMap<string, string>;
+  }>;
   intercept(db: PoolClient, lease: Lease, state: RunState, operation: Operation): Promise<Observation | undefined>;
   consume(db: PoolClient, lease: Lease, state: RunState, payload: unknown): Promise<ModelMessage | undefined>;
   finish(db: PoolClient, lease: Lease, state: RunState, effect: Effect): Promise<Effect>;
