@@ -207,6 +207,14 @@ export function applyPlan(state: RunState, raw: unknown) {
         eligibleEvidence: Object.fromEntries([...eligible].map((id) => [id, state.evidence[id] ?? []])),
       };
     }
+    if (input.action === "complete" && stage.document) {
+      const granted = state.delegations.filter((grant) => grant.active && grant.stageId === stage.id);
+      const matching = input.evidence.some((id) =>
+        state.evidence[id]?.includes(stage.document + "#1") &&
+        ((!stage.freshReviewer && !granted.length) || granted.some((grant) => grant.callId === id)),
+      );
+      if (!matching) return reject("missing evidence for " + stage.document);
+    }
     stage.status = input.action === "complete" ? "completed" : "partial";
     stage.evidenceGoalVersion = state.goalVersion;
     stage.evidence = [...new Set(input.evidence)];

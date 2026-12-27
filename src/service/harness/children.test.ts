@@ -111,6 +111,15 @@ describe.skipIf(!connectionString)("session family", () => {
     expect((await scope()).tools.find((entry) => entry.name === "read_document")?.parameters).toMatchObject({
       properties: { document: { enum: ["B"] } },
     });
+    const options = await scope();
+    expect(options.tools.filter((entry) => entry.name !== "send_message")[0]).toMatchObject({
+      name: "run_agent", parameters: { properties: { document: { enum: ["B"] } } },
+    });
+    expect(options.instructions).toContain('{"stageId":"review","document":"B","task":"Review B"}');
+    const blocked = await read("A");
+    expect(JSON.parse(blocked?.text ?? "{}").readyActions).toContainEqual({
+      name: "run_agent", arguments: { stageId: "review", document: "B", task: "Review B" },
+    });
     first.status = "completed";
     expect(await offered()).toMatchObject({ properties: { stageId: { enum: ["dependent"] } } });
     state.goalVersion++;
@@ -162,6 +171,20 @@ describe.skipIf(!connectionString)("session family", () => {
     expect(applyPlan(state, {
       action: "revise", revision: 1, goal: "check", stages: [{ ...stage, freshReviewer: true }],
     })).toHaveProperty("accepted");
+    const restricted = await transaction(pool, (db) => children.prepare(db, next, state));
+    expect(restricted.tools.map((entry) => entry.name)).not.toContain("read_document");
+    expect(restricted.tools.map((entry) => entry.name)).not.toContain("send_message");
+    for (const call of [
+      { name: "send_message", arguments: JSON.stringify({ stageId: "check", childId, message: "Read B" }) },
+      { name: "read_document", arguments: JSON.stringify({ document: "B" }) },
+    ]) {
+      const rejection = await transaction(pool, (db) =>
+        children.intercept(db, next, state, {
+          operationId: crypto.randomUUID(), status: "pending", call: { ...call, id: crypto.randomUUID() },
+        }),
+      );
+      expect(rejection?.text).toContain("error");
+    }
     const fresh = await attempt();
     expect(fresh.names).toContain("run_agent");
     const accepted = z.object({ accepted: z.literal(true), childId: z.uuid() }).parse(JSON.parse(fresh.result ?? "{}"));
@@ -410,6 +433,38 @@ describe.skipIf(!connectionString)("session family", () => {
     );
     expect(state.plan?.stages[0]?.citations).toEqual([]);
     expect(await finish("Revised")).toEqual({ kind: "finish", text: "Revised" });
+    await closeSession(pool, owner, sessionId);
+  });
+  it("removes superseded record exchanges as units while keeping completed citations after steering", async () => {
+    const { sessionId, lease, state } = await start();
+    state.history = [
+      { role: "user", content: "Compare these records" },
+      { role: "assistant", content: "", toolCalls: [
+        { name: "read_document", id: "one", arguments: '{"document":"A"}' },
+        { name: "read_document", id: "two", arguments: '{"document":"B"}' },
+      ] },
+      { role: "tool", toolCallId: "one", content: "Atlas" },
+      { role: "tool", toolCallId: "two", content: "Birch" },
+      { role: "runtime", content: '{"kind":"child.result","summary":"Birch"}' },
+    ];
+    const review = state.plan?.stages[0];
+    if (!review) throw Error("No stage");
+    state.plan?.stages.push({ ...review, id: "first", document: "A", status: "completed", evidence: ["one"] });
+    state.evidence = { one: ["A#1"], two: ["B#1"] };
+    const steering = await admit(pool, owner, {
+      sessionId, requestId: crypto.randomUUID(), lane: "next-step", targetTurnId: lease.id,
+      text: "Replace the second record", changeGoal: true,
+    });
+    if ("error" in steering) throw Error("steering rejected");
+    await transaction(pool, (db) =>
+      drainInputs(db, { ...lease, goal_version: 2, cursor_seq: steering.seq - 1, input_seq: steering.seq },
+        state, { ...documents, extension: children, decide: async () => { throw Error("No decision"); } }),
+    );
+    expect(state.history.map((entry) => entry.role)).toEqual(["user", "user"]);
+    expect(state.evidence).toEqual({});
+    const scope = await transaction(pool, (db) => children.prepare(db, { ...lease, goal_version: 2 }, state));
+    expect(scope.instructions).toContain("Pilot Atlas");
+    expect(scope.instructions).not.toContain("Pilot Birch");
     await closeSession(pool, owner, sessionId);
   });
   it("binds evidence to the assignment when the same goal and stage ID are reused", async () => {

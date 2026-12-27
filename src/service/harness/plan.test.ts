@@ -95,3 +95,18 @@ it("advertises the saved base revision when goal and plan versions diverge", () 
     ),
   });
 });
+
+it("requires a scoped stage's own record even when dependencies have valid evidence", () => {
+  const state = runSchema.parse({ evidence: { first: ["A#1"], unrelated: ["C#1"], second: ["B#1"] } });
+  expect(applyPlan(state, {
+    ...args, stages: [{ ...requirements, document: "A" }, { ...review, document: "B" }],
+  })).toHaveProperty("accepted");
+  expect(applyPlan(state, {
+    action: "complete", revision: 1, stageId: "compare", evidence: ["first"],
+  })).toHaveProperty("accepted");
+  const complete = (evidence: string[]) =>
+    applyPlan(state, { action: "complete", revision: 2, stageId: "review", evidence });
+  expect(complete(["first"])).toHaveProperty("error", "missing evidence for B");
+  expect(complete(["unrelated"])).toHaveProperty("error", "missing evidence for B");
+  expect(complete(["first", "second"])).toHaveProperty("accepted", true);
+});

@@ -42,6 +42,36 @@ export async function directory(db: PoolClient, lease: Lease) {
   return z.array(entry).parse(rows.rows);
 }
 
+export async function activity(db: PoolClient, lease: Lease) {
+  const result = await db.query(
+    `select request_id as "requestId",child_id as "childId",assignment,outcome,tool_call_id as "callId"
+ from agent_requests where parent_turn=$1 and goal_version=$2 order by child_turn`,
+    [lease.id, lease.goal_version],
+  );
+  return z
+    .array(
+      z.object({
+        requestId: z.uuid(),
+        childId: z.uuid(),
+        assignment: z.string(),
+        outcome: z.string().nullable(),
+        callId: z.string(),
+      }),
+    )
+    .parse(result.rows);
+}
+
+export function canMessage(
+  stage: Plan["stages"][number],
+  agent: z.infer<typeof entry>,
+  assigned: Awaited<ReturnType<typeof activity>>,
+) {
+  if (stage.document !== agent.document) return false;
+  const existing = assigned.filter((request) => request.assignment === stage.id && request.outcome !== "failed");
+  if (existing.length) return existing.some((request) => request.childId === agent.childId);
+  return !stage.freshReviewer;
+}
+
 export function needsNewReviewer(
   stage: Plan["stages"][number],
   agents: Awaited<ReturnType<typeof directory>>,
@@ -110,7 +140,10 @@ export async function reserve(
   const childId = "childId" in input ? input.childId : crypto.randomUUID();
   if ("childId" in input) {
     const known = (await directory(db, lease)).find((entry) => entry.childId === childId);
-    if (!known || known.document !== stage.document) return undefined;
+    const assigned = (await activity(db, lease)).filter((request) =>
+      state.delegations.some((grant) => grant.active && grant.requestId === request.requestId),
+    );
+    if (!known || !canMessage(stage, known, assigned)) return undefined;
     await db.query("savepoint delegation");
     await db.query(
       "update agent_children set idle_since=null,expires_at=null,expired_at=null where child_id=$1",

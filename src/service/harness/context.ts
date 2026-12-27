@@ -3,9 +3,28 @@ import type { PoolClient } from "pg";
 import { tokenCount, defaultContextHardTokens } from "../agent/context-summary";
 import type { ModelMessage, ModelRequest, ModelTool } from "./contracts";
 import type { Runtime } from "./extension";
+import { parseArguments } from "./documents";
 import { citedRecords, planTool, readyStages } from "./plan";
 import { runSchema, type RunState } from "./state";
 import type { Lease } from "./store";
+
+function omitObsoleteReviews(state: RunState) {
+  const retained = new Set(state.plan?.stages.flatMap((stage) => stage.evidence));
+  let omitExchange = false;
+  state.history = state.history.filter((message, index) => {
+    if (index < state.turnStart) return true;
+    if (message.role === "runtime")
+      return !z.object({ kind: z.literal("child.result") }).safeParse(parseArguments(message.content)).success;
+    if (message.role === "assistant") {
+      omitExchange = message.toolCalls.some((call) =>
+        (call.name === "read_document" && !retained.has(call.id)) ||
+        ["run_agent", "send_message", "wait_agent"].includes(call.name),
+      );
+      return !omitExchange;
+    }
+    return message.role !== "tool" || !omitExchange;
+  });
+}
 
 const user = z.object({ kind: z.literal("user"), text: z.string(), changeGoal: z.boolean() });
 export async function drainInputs(db: PoolClient, lease: Lease, state: RunState, runtime: Runtime) {
@@ -70,6 +89,8 @@ export async function drainInputs(db: PoolClient, lease: Lease, state: RunState,
               .flatMap((id) => state.evidence[id] ?? []);
           }
         }
+        omitObsoleteReviews(state);
+        state.previousCitations = undefined;
         state.evidence = {};
       }
       state.history.push({ role: "user", content: parsed.data.text });
