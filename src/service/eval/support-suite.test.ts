@@ -123,6 +123,8 @@ it.skipIf(!connectionString)(
       expect(instructions.get("handoff_proposed")).toContain('button labels "Confirm" and "Cancel"');
       expect(instructions.get("timezone_unresolved")).toContain("Early Risers could not verify the local time");
       expect(instructions.get("outside_window")).toContain("No Early Risers code was issued");
+      expect(instructions.get("promotion_eligible")).toContain("The server publishes verified action receipts");
+      expect(instructions.get("promotion_eligible")).not.toContain("The server does not append");
       expect(instructions.get("promotion_eligible")).toContain("Copy window and the issued code");
       expect(instructions.get("promotion_eligible")).not.toContain("No Early Risers code was issued");
     } finally {

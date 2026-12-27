@@ -55,7 +55,7 @@ it("reports the actual issued code once alongside a tracked order", () => {
   });
   if (!claim || !orders) throw Error("Invalid receipt");
   expect(publishSupportAnswer("Your code is EARLY-FAKENEWS.", [orders, claim, claim])).toBe(
-    "#Q126 is shipped. https://track.example/T3 Your Early Risers code is EARLY-A8BA32BA for 10% off.",
+    "#Q126 is shipped. https://track.example/T3 Your Early Risers code is EARLY-A8BA32BA for 10% off. The local claim window is 08:00-10:00.",
   );
 });
 

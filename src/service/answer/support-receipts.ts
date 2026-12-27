@@ -41,7 +41,7 @@ function receiptText(receipt: SupportReceipt): string {
     case "handoff_proposed":
       return "Your request for a person is pending. Choose Confirm to open a case or Cancel to discard the request.";
     case "promotion_eligible":
-      return `Your ${receipt.campaign} code is ${receipt.code} for ${receipt.discountPercent}% off.`;
+      return `Your ${receipt.campaign} code is ${receipt.code} for ${receipt.discountPercent}% off. The local claim window is 08:00-10:00.`;
     case "promotion_ineligible":
       if (receipt.reason === "timezone_unresolved")
         return "I couldn't verify the local time for Early Risers, so no code was issued.";

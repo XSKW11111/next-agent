@@ -86,7 +86,12 @@ export function supportRuntime(decide: Decide, execute: ReturnType<typeof suppor
   return {
     decide,
     tools,
-    instructions: supportSystemPrompt.replace("leave the draft empty", "reply with the outage sentence"),
+    instructions: supportSystemPrompt
+      .replace(
+        "The server does not append its own order, product, promotion, or handoff sentences.",
+        "The server publishes verified action receipts for promotion claims and handoffs, including accompanying reads.",
+      )
+      .replace("leave the draft empty", "reply with the outage sentence"),
     async read() {
       throw Error("Unscoped support read");
     },
