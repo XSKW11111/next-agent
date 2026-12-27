@@ -46,3 +46,30 @@ it("validates dependencies, revisions, current evidence and retained work", () =
     }),
   ).toHaveProperty("error");
 });
+
+it("advertises the saved base revision when goal and plan versions diverge", () => {
+  const state = runSchema.parse({});
+  applyPlan(state, args);
+  state.goalVersion++;
+  const correction = planTool(state);
+  expect(correction.parameters).toMatchObject({
+    properties: { revision: { const: 1 }, action: { const: "revise" } },
+  });
+  expect(correction.description).toContain("revision 1");
+  expect(applyPlan(state, { ...args, action: "revise", revision: 2 })).toMatchObject({
+    error: "wrong revision",
+    expectedRevision: 1,
+    receivedRevision: 2,
+  });
+  expect(applyPlan(state, { ...args, action: "revise", revision: 1 })).toMatchObject({
+    accepted: true,
+    plan: { revision: 2 },
+  });
+  expect(planTool(state).parameters).toMatchObject({
+    anyOf: Array.from({ length: 3 }, () =>
+      expect.objectContaining({
+        properties: expect.objectContaining({ revision: expect.objectContaining({ const: 2 }) }),
+      }),
+    ),
+  });
+});
