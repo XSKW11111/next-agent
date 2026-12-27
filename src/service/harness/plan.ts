@@ -124,6 +124,10 @@ export function applyPlan(state: RunState, raw: unknown) {
   if (input.action !== "create" && input.revision !== current?.revision)
     return {
       ...reject("wrong revision"),
+      ...(current && {
+        correction: "Recheck the current plan and use this saved revision unchanged.",
+        expectedArguments: { ...input, revision: current.revision },
+      }),
       expectedRevision: current?.revision ?? null,
       receivedRevision: input.revision,
     };

@@ -1,7 +1,7 @@
 import type { PoolClient } from "pg";
 import { z } from "zod";
 import { directory, assignmentFor, requestFor, reserve, retire, settle } from "./child-directory";
-import { documentId, documents, parseArguments, readDocument } from "./documents";
+import { comparisonOrder, documentId, documents, parseArguments, readDocument } from "./documents";
 import type { Extension, Observation } from "./extension";
 import { assignment, reservedCall, unsafeCallId, type RunState } from "./state";
 import { persistable } from "./persistence";
@@ -79,6 +79,12 @@ async function activity(db: PoolClient, lease: Lease) {
     .parse(result.rows);
 }
 
+function citedRecords(state: RunState) {
+  return new Set(state.plan?.stages.flatMap((stage) =>
+    stage.citations ?? stage.evidence.flatMap((id) => state.evidence[id] ?? []),
+  ));
+}
+
 function reviewWork(state: RunState, requests: Awaited<ReturnType<typeof activity>>) {
   const ready = readyStages(state).filter((stage) => documentId.safeParse(stage.document).success);
   const assigned = requests.filter((request) =>
@@ -143,6 +149,7 @@ export const children: Extension = {
         "A new goal cancels outstanding requests. Reuse idle or expired reviewers for the same record only.",
         "For a returning reviewer, first create a fresh stage for its document, then use send_message with its childId. Expiry preserves the reviewer.",
         "Only delegate listed ready stages. After child.result, use update_plan complete with its callId before starting dependent work. Read records assigned to you directly with read_document.",
+        ...(resolved ? comparisonOrder(citedRecords(state)) : []),
         ...(resolved || (!state.plan && returning.length)
           ? [
               "For comparisons and summaries, state exact figures side by side. Cite each source as document letter and §1. Avoid rankings or claims about which price is lower. Preserve the source values and citations in summaries.",
@@ -265,11 +272,7 @@ export const children: Extension = {
       if (effect.kind === "finish") {
         const pending = (await activity(db, lease)).find((result) => !result.outcome);
         if (pending) return { kind: "park", requestId: pending.requestId };
-        const references = new Set(
-          state.plan?.stages.flatMap((stage) =>
-            stage.citations ?? stage.evidence.flatMap((id) => state.evidence[id] ?? []),
-          ),
-        );
+        const references = citedRecords(state);
         const missing = documentId.options
           .filter((id) => references.has(id + "#1"))
           .map((id) => id + " §1")

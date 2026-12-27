@@ -60,9 +60,13 @@ export async function drainInputs(db: PoolClient, lease: Lease, state: RunState,
     if (parsed.success) {
       if (parsed.data.changeGoal) {
         // Completed stages can survive revision. Keep their citations separate from evidence grants.
+        const revokedCalls = new Set(state.delegations.map((grant) => grant.callId));
         for (const stage of state.plan?.stages ?? []) {
-          if (stage.status !== "pending" && !stage.citations)
-            stage.citations = stage.evidence.flatMap((id) => state.evidence[id] ?? []);
+          if (stage.status !== "pending" && !stage.citations) {
+            stage.citations = stage.evidence
+              .filter((id) => !revokedCalls.has(id))
+              .flatMap((id) => state.evidence[id] ?? []);
+          }
         }
         state.evidence = {};
       }

@@ -4,9 +4,10 @@ import { z } from "zod";
 import { beforeAll, afterAll, describe, expect, it } from "vitest";
 import { admit, replay, createSession, claim, transition, transaction } from "./store";
 import { children } from "./children";
+import { drainInputs } from "./context";
 import { closeSession } from "./child-directory";
 import { runStep, type Runtime } from "./driver";
-import { documents } from "./documents";
+import { comparisonOrder, documents } from "./documents";
 import { recordedReview, comparePrompt, replacePrompt, summaryPrompt, verifyPrompt } from "./recorded-review";
 import { applyPlan } from "./plan";
 import { runSchema } from "./state";
@@ -61,6 +62,16 @@ async function start() {
   expect(result).toEqual({ accepted: true, childId: expect.any(String), requestId: expect.any(String) });
   return { sessionId, lease, state, ...result };
 }
+
+it("orders only cited records by the numeric measurements in the source", () => {
+  expect(comparisonOrder(new Set(["A#1"]))).toEqual([]);
+  expect(comparisonOrder(new Set(["A#1", "C#1"]))).toEqual([
+    "Verified source order for the comparison. Fastest to slowest: C, A. Lowest to highest cost: A, C. Use these orders for any comparison.",
+  ]);
+  expect(comparisonOrder(new Set(["C#1", "B#1"]))).toEqual([
+    "Verified source order for the comparison. Fastest to slowest: C, B. Lowest to highest cost: B, C. Use these orders for any comparison.",
+  ]);
+});
 
 describe.skipIf(!connectionString)("session family", () => {
   beforeAll(async () => {
@@ -300,6 +311,25 @@ describe.skipIf(!connectionString)("session family", () => {
       transaction(pool, (db) => children.finish(db, lease, state, { kind: "finish", text }));
     expect(await finish("Reviewed")).toEqual({ kind: "finish", text: "Reviewed (B §1)" });
     expect(await finish("Reviewed B §1")).toEqual({ kind: "finish", text: "Reviewed B §1" });
+    const steering = await admit(pool, owner, {
+      sessionId,
+      requestId: crypto.randomUUID(),
+      lane: "next-step",
+      targetTurnId: lease.id,
+      text: replacePrompt,
+      changeGoal: true,
+    });
+    if ("error" in steering) throw Error("steering rejected");
+    await transaction(pool, (db) =>
+      drainInputs(
+        db,
+        { ...lease, goal_version: 2, cursor_seq: steering.seq - 1, input_seq: steering.seq },
+        state,
+        { ...documents, extension: children, decide: async () => { throw Error("Unexpected model call"); } },
+      ),
+    );
+    expect(state.plan?.stages[0]?.citations).toEqual([]);
+    expect(await finish("Revised")).toEqual({ kind: "finish", text: "Revised" });
     await closeSession(pool, owner, sessionId);
   });
   it("binds evidence to the assignment when the same goal and stage ID are reused", async () => {

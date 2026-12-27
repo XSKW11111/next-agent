@@ -63,6 +63,7 @@ it("advertises the saved base revision when goal and plan versions diverge", () 
     error: "wrong revision",
     expectedRevision: 1,
     receivedRevision: 2,
+    expectedArguments: { ...args, action: "revise", revision: 1 },
   });
   expect(applyPlan(state, { ...args, action: "revise", revision: 1 })).toMatchObject({
     accepted: true,

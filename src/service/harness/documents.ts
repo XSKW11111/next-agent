@@ -3,10 +3,21 @@ import type { Runtime, Observation } from "./extension";
 
 export const documentId = z.enum(["A", "B", "C"]);
 const documentsById = {
-  A: "A §1. Pilot Atlas delivered in 12 days, cost $420 and required two reviewers.",
-  B: "B §1. Pilot Birch delivered in 17 days, cost $370 and required three reviewers.",
-  C: "C §1. Pilot Cedar delivered in 9 days, cost $510 and required one reviewer.",
+  A: { name: "Atlas", days: 12, price: 420, reviewers: "two reviewers" },
+  B: { name: "Birch", days: 17, price: 370, reviewers: "three reviewers" },
+  C: { name: "Cedar", days: 9, price: 510, reviewers: "one reviewer" },
 };
+
+export function comparisonOrder(references: ReadonlySet<string>) {
+  const ids = documentId.options.filter((id) => references.has(id + "#1"));
+  if (ids.length < 2) return [];
+  const order = (field: "days" | "price") =>
+    [...ids].sort((a, b) => documentsById[a][field] - documentsById[b][field]).join(", ");
+  return [
+    "Verified source order for the comparison. Fastest to slowest: " + order("days") +
+      ". Lowest to highest cost: " + order("price") + ". Use these orders for any comparison.",
+  ];
+}
 
 export function parseArguments(input: string): unknown {
   try {
@@ -18,7 +29,12 @@ export function parseArguments(input: string): unknown {
 }
 
 export function readDocument(document: z.infer<typeof documentId>): Observation {
-  return { text: documentsById[document], evidenceRefs: [document + "#1"] };
+  const record = documentsById[document];
+  return {
+    text: document + " §1. Pilot " + record.name + " delivered in " + record.days +
+      " days, cost $" + record.price + " and required " + record.reviewers + ".",
+    evidenceRefs: [document + "#1"],
+  };
 }
 
 export const documents: Pick<Runtime, "instructions" | "tools" | "read"> = {
