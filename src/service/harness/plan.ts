@@ -128,6 +128,8 @@ export function applyPlan(state: RunState, raw: unknown) {
       receivedRevision: input.revision,
     };
   if (input.action === "create" || input.action === "revise") {
+    if (input.stages.length === 1 && input.stages[0]?.dependsOn.length)
+      return reject("A single stage has no other stages to depend on. Set dependsOn to [].");
     if (!validStages(input.stages)) return reject("duplicate, unknown or cyclic dependency");
     if (current && current.goalVersion === state.goalVersion && input.goal !== current.goal)
       return reject("goal change requires user authorization");

@@ -58,7 +58,14 @@ export async function drainInputs(db: PoolClient, lease: Lease, state: RunState,
   for (const entry of inputs) {
     const parsed = user.safeParse(entry.payload);
     if (parsed.success) {
-      if (parsed.data.changeGoal) state.evidence = {};
+      if (parsed.data.changeGoal) {
+        // Completed stages can survive revision. Keep their citations separate from evidence grants.
+        for (const stage of state.plan?.stages ?? []) {
+          if (stage.status !== "pending" && !stage.citations)
+            stage.citations = stage.evidence.flatMap((id) => state.evidence[id] ?? []);
+        }
+        state.evidence = {};
+      }
       state.history.push({ role: "user", content: parsed.data.text });
     } else {
       if (!runtime.extension) throw Error("Unknown input");

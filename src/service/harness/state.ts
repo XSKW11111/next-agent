@@ -19,6 +19,7 @@ export const planSchema = z.object({
       assignment.extend({
         status: z.enum(["pending", "completed", "partial"]),
         evidenceGoalVersion: z.int().positive().optional(),
+        citations: z.array(z.string()).optional(),
         evidence: z.array(z.string()),
         gap: z.string().optional(),
       }),

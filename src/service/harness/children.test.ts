@@ -281,6 +281,27 @@ describe.skipIf(!connectionString)("session family", () => {
     expect((await pool.query("select from agent_requests where root_id=$1", [sessionId])).rowCount).toBe(1);
     await closeSession(pool, owner, sessionId);
   });
+  it("adds missing citations only for evidence used by the finished plan", async () => {
+    const { sessionId, lease, state } = await start();
+    const child = await claim(pool);
+    if (!child) throw Error("no reviewer");
+    await transition(pool, child, async (db, current) => {
+      current.cursor_seq = current.input_seq;
+      return children.finish(db, current, runSchema.parse({ evidence: { proof: ["B#1"] } }), {
+        kind: "finish",
+        text: "B evidence",
+      });
+    });
+    state.evidence = { delegate: ["B#1"], unrelated: ["C#1"] };
+    expect(applyPlan(state, {
+      action: "complete", revision: 1, stageId: "review", evidence: ["delegate"],
+    })).toHaveProperty("accepted", true);
+    const finish = (text: string) =>
+      transaction(pool, (db) => children.finish(db, lease, state, { kind: "finish", text }));
+    expect(await finish("Reviewed")).toEqual({ kind: "finish", text: "Reviewed (B §1)" });
+    expect(await finish("Reviewed B §1")).toEqual({ kind: "finish", text: "Reviewed B §1" });
+    await closeSession(pool, owner, sessionId);
+  });
   it("binds evidence to the assignment when the same goal and stage ID are reused", async () => {
     const { sessionId, lease, state, requestId } = await start();
     const child = await claim(pool);
@@ -387,6 +408,11 @@ describe.skipIf(!connectionString)("session family", () => {
         "select text from agent_events where session_id=$1 and kind='completed' order by seq",
         [sessionId],
       );
+      const retained = await restarted.query(
+        "select state->'plan'->'stages'->0->'citations' as citations, state->'evidence' ? 'source-A' as eligible from agent_turns where id=$1",
+        [first.turnId],
+      );
+      expect(retained.rows).toEqual([{ citations: ["A#1"], eligible: false }]);
       expect(answers.rows).toHaveLength(2);
       expect(answers.rows[0]?.text).toContain("A §1");
       expect(answers.rows[0]?.text).toContain("C §1");

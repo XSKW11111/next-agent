@@ -150,7 +150,7 @@ export const children: Extension = {
           : []),
         ...(returning.length && !state.plan
           ? [
-              "This is a new turn with no plan. To ask an existing reviewer, first call update_plan with action create and one stage for its document. Do not read it yourself. Then call send_message. A summary alone needs no tools.",
+              "This is a new turn with no plan. To ask an existing reviewer, first call update_plan with action create, a new goal matching the latest request, and one stage for its document with dependsOn: []. Do not read it yourself. Then call send_message. A summary alone needs no tools.",
             ]
           : []),
         ...(returning.length && available.some((stage) => returning.some((agent) => agent.document === stage.document))
@@ -265,6 +265,16 @@ export const children: Extension = {
       if (effect.kind === "finish") {
         const pending = (await activity(db, lease)).find((result) => !result.outcome);
         if (pending) return { kind: "park", requestId: pending.requestId };
+        const references = new Set(
+          state.plan?.stages.flatMap((stage) =>
+            stage.citations ?? stage.evidence.flatMap((id) => state.evidence[id] ?? []),
+          ),
+        );
+        const missing = documentId.options
+          .filter((id) => references.has(id + "#1"))
+          .map((id) => id + " §1")
+          .filter((citation) => !effect.text.includes(citation));
+        if (missing.length) return { kind: "finish", text: effect.text + " (" + missing.join(", ") + ")" };
       }
       return effect;
     }
