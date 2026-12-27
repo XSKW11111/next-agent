@@ -497,6 +497,40 @@ describe.skipIf(!connectionString)("step recovery", () => {
       ],
     ]);
   });
+  it("restores only supported pilot citations in a tool-free follow-up without granting evidence", async ({ onTestFinished }) => {
+    const { sessionId } = await start("Give a concise overview");
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    const lease = await claim(pool);
+    if (!lease) throw Error("Missing follow-up");
+    const state = runSchema.parse({ previousCitations: ["A#1", "C#1"] });
+    const published = (text: string, overrides = {}) => transaction(pool, (db) =>
+      children.finish(db, lease, { ...state, ...overrides }, { kind: "finish", text }),
+    );
+    const summary = "Pilot C delivered in just 9 days at a cost of $510 with a single reviewer, while Pilot A took 12 days for $420 but required two reviewers.";
+    expect(await published(summary)).toEqual({ kind: "finish", text: summary + " (A §1, C §1)" });
+    expect(await published(summary + " (A §1)")).toEqual({ kind: "finish", text: summary + " (A §1) (C §1)" });
+    const one = "Record Atlas took 12 days, cost $420 and used 2 reviewers.";
+    expect(await published(one)).toEqual({ kind: "finish", text: one + " (A §1)" });
+    for (const text of [
+      "How do I update my profile?",
+      "Please record a quote of $420 for 12 days with two reviewers.",
+      "Pilot C took 9 days, cost $510k and used a single reviewer.",
+      "A and C are the choices. Shipping takes 12 days for $420 with two reviewers.",
+      "Pilot A took 9 days, cost $510 and needed one reviewer.",
+      "Pilot A took 12 days, cost $420.50 and needed two reviewers.",
+      "Pilot B took 17 days, cost $370 and needed three reviewers.",
+      "Pilot C did not take 9 days, cost $510 or need a single reviewer.",
+      "Pilot A was discussed. Other work took 12 days, cost $420 and needed two reviewers.",
+    ]) expect(await published(text)).toEqual({ kind: "finish", text });
+    for (const overrides of [{ previousTurnFailed: true }, { previousCitations: [] }, { toolCount: 1 }])
+      expect(await published(summary, overrides)).toEqual({ kind: "finish", text: summary });
+    expect(await transaction(pool, (db) => children.finish(db, lease, state, { kind: "fail", text: summary })))
+      .toEqual({ kind: "fail", text: summary });
+    expect(state.evidence).toEqual({});
+  });
+
   it("keeps confirmed review references in a failed turn summary without reusing findings or grants", async () => {
     const { sessionId } = await start(comparePrompt);
     await admit(pool, owner, {

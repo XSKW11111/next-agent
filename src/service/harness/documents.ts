@@ -12,6 +12,38 @@ export function sourceFacts(references: ReadonlySet<string>) {
   return documentId.options.filter((id) => references.has(id + "#1")).map((id) => readDocument(id).text);
 }
 
+const reviewerWords = new Map([["1", "one"], ["single", "one"], ["2", "two"], ["3", "three"]]);
+
+// Link only a complete, unambiguous measurement set to a previously verified
+// record. A shared letter, an amount or an adjacent record is insufficient.
+export function summaryReferences(text: string, previous: readonly string[]) {
+  const references = new Set<string>();
+  const sentences = text.replaceAll("*", "").split(/[!?;\n]|\.(?!\d)/);
+  for (const sentence of sentences) {
+    if (/\b(?:not|never|no|incorrect|wrong|false)\b|n['’]t\b/i.test(sentence)) continue;
+    for (const claim of sentence.split(/(?=\b(?:pilot|record)\s+\w+)/i)) {
+      const label = /^(?:pilot|record)\s+(\w+)\b/i.exec(claim)?.[1];
+      if (!label) continue;
+      const id = documentId.options.find((key) =>
+        key === label || documentsById[key].name === label,
+      );
+      if (!id || !previous.includes(id + "#1")) continue;
+      const record = documentsById[id];
+      const measurements = claim.toLowerCase();
+      const durations = measurements.match(/\b\d+(?:\.\d+)? days?\b/g);
+      const prices = measurements.match(/\$\d+(?:,\d+)*(?:\.\d+)?[a-z]*/g);
+      const counts = [...measurements.matchAll(/\b(\w+) (reviewers?)\b/g)];
+      const count = counts[0]?.[1];
+      if (durations?.length !== 1 || durations[0] !== record.days + " days") continue;
+      if (prices?.length !== 1 || prices[0] !== "$" + record.price) continue;
+      if (counts.length !== 1 || !count) continue;
+      if ((reviewerWords.get(count) ?? count) + " " + counts[0]?.[2] !== record.reviewers) continue;
+      references.add(id + "#1");
+    }
+  }
+  return references;
+}
+
 export function comparisonOrder(references: ReadonlySet<string>) {
   const ids = documentId.options.filter((id) => references.has(id + "#1"));
   if (ids.length < 2) return [];
