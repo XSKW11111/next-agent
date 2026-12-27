@@ -1,30 +1,30 @@
 import { expect, test, vi } from "vitest";
 import type { AgentConfig } from "@/infra/agent-config";
-import { orderNumberSchema } from "../../../domain/order";
-import { parse, type Parsed } from "../../../domain/parse";
+import { orderNumberSchema } from "@/domain/order";
+import { parse, type Parsed } from "@/domain/parse";
 import {
   sessionIdSchema,
   type Session,
   type SessionId,
   type UnmatchedOrderStreak,
-} from "../../../domain/session";
-import { parseTurn } from "../../../domain/turn";
-import type { Proposal, SupportCase } from "../../../domain/handoff";
-import { memoryLangSmithRunsPort } from "../../../infra/langsmith/langsmith-runs-port";
-import { captureHandoff, type ProposalStore } from "../../../service/business/handoff/handoff";
-import type { CatalogOrder, OrderCatalog, OrderStreakStore } from "../../../service/business/order/lookup-order";
-import type { ProductSearchDependencies } from "../../../service/business/product/search-products";
-import type { EarlyRisersCodeStore } from "../../../service/business/promotion/claim-early-risers";
+} from "@/domain/session";
+import { parseTurn } from "@/domain/turn";
+import type { Proposal, SupportCase } from "@/domain/handoff";
+import { memoryLangSmithRunsPort } from "@/infra/langsmith/langsmith-runs-port";
+import { captureHandoff, type ProposalStore } from "@/service/business/handoff/handoff";
+import type { CatalogOrder, OrderCatalog, OrderStreakStore } from "@/service/business/order/lookup-order";
+import type { ProductSearchDependencies } from "@/service/business/product/search-products";
+import type { EarlyRisersCodeStore } from "@/service/business/promotion/claim-early-risers";
 import type { ScriptedModel, SupportMessage, SupportTurnDependencies } from "../../../service/agent/support-turn";
-import { memoryToolCardStore } from "../../../service/tool/customer-tool-cards";
-import type { MessageStore, SequenceUpdate, TurnMessage } from "../../../service/turn/message-store";
+import { memoryToolCardStore } from "@/service/tool/customer-tool-cards";
+import type { MessageStore, SequenceUpdate, TurnMessage } from "@/service/turn/message-store";
 import { createTurnTracingSession } from "../../../service/turn/submit-traced-turn";
 import { POST as createSession } from "./sessions/support-baseline";
 import { GET as readMessages, POST as sendMessage } from "./sessions/[id]/messages/support-baseline";
 import { POST as confirmProposal } from "./sessions/[id]/handoffs/[proposalId]/confirm/support-baseline";
 import { POST as cancelProposal } from "./sessions/[id]/handoffs/[proposalId]/cancel/support-baseline";
 import { installChatRuntime, type ChatRuntime, type SessionStore } from "./runtime";
-import { ownerHash } from "./session-ownership";
+import { ownerHash } from "@/app/api/chat/session-ownership";
 
 const sessionId = "11111111-1111-4111-8111-111111111111";
 const otherSessionId = "55555555-5555-4555-8555-555555555555";

@@ -1,18 +1,18 @@
 import { expect, test } from "vitest";
-import type { Proposal, SupportCase } from "../../domain/handoff";
-import { parse, type Parsed } from "../../domain/parse";
-import { orderNumberSchema, type OrderNumber } from "../../domain/order";
+import type { Proposal, SupportCase } from "@/domain/handoff";
+import { parse, type Parsed } from "@/domain/parse";
+import { orderNumberSchema, type OrderNumber } from "@/domain/order";
 import {
   sessionIdSchema,
   type Session,
   type SessionId,
   type UnmatchedOrderStreak,
-} from "../../domain/session";
-import type { TurnId } from "../../domain/turn";
-import type { ProposalStore } from "../business/handoff/handoff";
-import type { CatalogOrder, OrderCatalog, OrderStreakStore } from "../business/order/lookup-order";
-import type { ProductSearchDependencies } from "../business/product/search-products";
-import type { EarlyRisersCodeStore } from "../business/promotion/claim-early-risers";
+} from "@/domain/session";
+import type { TurnId } from "@/domain/turn";
+import type { ProposalStore } from "@/service/business/handoff/handoff";
+import type { CatalogOrder, OrderCatalog, OrderStreakStore } from "@/service/business/order/lookup-order";
+import type { ProductSearchDependencies } from "@/service/business/product/search-products";
+import type { EarlyRisersCodeStore } from "@/service/business/promotion/claim-early-risers";
 import { runSupportTurn, type ScriptedModel, type SupportMessage, type SupportTurnDependencies } from "./support-turn";
 
 const sessionId = "11111111-1111-4111-8111-111111111111";

@@ -1,17 +1,17 @@
 import { randomUUID } from "node:crypto";
-import type { ChatRuntime } from "@/app/api/chat/runtime";
+import type { ChatRuntime } from "@/legacy-tests/app/api/chat/runtime";
 import { parseSession, type Session } from "@/domain/session";
 import type { Proposal, SupportCase } from "@/domain/handoff";
 import { parseAgentConfig } from "@/infra/agent-config";
 import { parseLangSmithTraceConfig, parseTerminalObservability } from "@/infra/langsmith/trace-config";
 import { createLangSmithRunsPort } from "@/infra/langsmith/langsmith-runs-port";
-import { openRouterModel } from "@/infra/open-router-model";
+import { openRouterModel } from "@/legacy-tests/infra/open-router-model";
 import { createAgentSupabase } from "@/infra/supabase";
 import { openRouterEmbedder, supabaseEarlyRisers, supabaseOrderCatalog, supabaseProductCatalog } from "@/infra/supabase-catalog";
 import { supabaseMessages, supabaseSessions, supabaseStreaks } from "@/infra/supabase-support";
 import type { ProposalStore } from "@/service/business/handoff/handoff";
 import { memoryToolCardStore } from "@/service/tool/customer-tool-cards";
-import { createTurnTracingSession } from "@/service/turn/submit-traced-turn";
+import { createTurnTracingSession } from "@/legacy-tests/service/turn/submit-traced-turn";
 
 const placeholderSessionId = "00000000-0000-4000-8000-000000000000";
 

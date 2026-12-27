@@ -2,7 +2,7 @@
 
 ## Problem
 
-The live chat stores sessions and messages in Supabase and calls an external model. A local traffic experiment must exercise the repository's `runSupportTurn` logic without sending 1,000 paid model requests or changing production data. The experiment needs one SQLite server for durable state during a run, Redis for a disposable cache, multiple agent workers, and a load client that checks answers as well as latency. It is a controlled simulation of the order lookup path, not a production capacity estimate.
+A local traffic experiment must exercise the durable turn driver without sending 1,000 paid model requests or changing production data. The experiment needs one SQLite server for durable state during a run, Redis for a disposable cache, multiple agent workers, and a load client that checks answers as well as latency. It is a controlled simulation of the order lookup path, not a production capacity estimate.
 
 ## Usage from the caller's view
 
@@ -14,15 +14,15 @@ The agent service exposes one test endpoint. `POST /turn` accepts `{ "requestId"
 
 ## Current path and boundaries
 
-`runSupportTurn` owns the LangGraph turn. Its order dependency reads a catalog and updates the unmatched order streak. The live app wires those dependencies to Supabase in `src/infra/live-runtime.ts`. The simulator wires the same turn function to a scripted model, a fixed order fixture, SQLite state, and Redis cache. It does not call the Next.js chat route, Supabase, OpenRouter, or the other three support tools. Those paths need separate load tests before production sizing.
+Each agent pod uses the durable driver and its own loopback PostgreSQL sidecar for turn state. A scripted model calls the order lookup with a fixed fixture, SQLite streak store and Redis cache. The simulator bypasses the Next.js chat route, Supabase and external providers.
 
-The load Job sends HTTP requests to the agent Service. Kubernetes spreads them over two stateless agent pods. Both pods use the same SQLite HTTP Service and Redis Service. SQLite has one pod and one database file. Redis has one pod and no persistence. The cache never owns a session, message, streak, or other business outcome.
+The load Job sends HTTP requests to the agent Service. Kubernetes spreads them over two agent pods with independent turn stores. Both pods use the same SQLite HTTP Service and Redis Service. SQLite has one pod and one database file. Redis has one pod and no persistence. The cache never owns a session, message, streak, or other business outcome.
 
 ```mermaid
 flowchart LR
   J[Load Job: 1,000 POST /turn] --> S[Agent Service]
-  S --> A1[Agent pod 1: runSupportTurn]
-  S --> A2[Agent pod 2: runSupportTurn]
+  S --> A1[Agent pod 1: runStep]
+  S --> A2[Agent pod 2: runStep]
   A1 --> Q[SQLite HTTP Service]
   A2 --> Q
   A1 --> R[Redis Service]
@@ -66,7 +66,7 @@ The module boundaries follow the state owners.
 | Module | Public operation | State and invariant it owns |
 | --- | --- | --- |
 | `agent-server.ts` | `POST /turn` | Parses the request once and maps turn failures to HTTP responses. |
-| `agent-turn.ts` | `runSimulatedTurn(requestId)` | Calls the real `runSupportTurn` with one scripted order lookup. |
+| `agent-turn.ts` | `createLoadRunner(pool)` | Calls the real `runStep` with one scripted order lookup. |
 | `sqlite-server.mjs` | `POST /sessions`, `PUT /streak`, `POST /messages`, `GET /stats` | Owns SQLite schema, bounded input, transactions, and duplicate detection. |
 | `redis-client.ts` | `redisCommand` | Encodes one Redis command and parses its response. |
 | `load.ts` | 1,000 bounded HTTP calls | Checks replies, counts failures, and compares SQLite rows with requests. |
@@ -76,13 +76,13 @@ The SQLite server is one process using Node's `DatabaseSync`. The HTTP boundary 
 
 The order fixture is immutable for the whole run. On a cache hit, the agent checks that Redis contains the expected fixture. On a miss, it uses the fixed fixture and sets a ten-minute TTL. If Redis is unavailable, the agent uses the same fixture and reports `unavailable`. The order answer must stay correct in all three cases. There is no cache invalidation protocol because the fixture cannot change during this experiment. A changing catalog would need a versioned key or an invalidation owner.
 
-The request path is `load.ts` to `agent-server.ts` to `runSupportTurn` to the SQLite and Redis adapters, then back to the load client. The client validates the literal expected order answer and tool name. At the end it reads SQLite counts. Every request must create one session, one customer row, and one assistant row. A non-2xx response, wrong answer, mismatched row count, or Redis failure that changes the answer makes the Job fail.
+The request path is `load.ts` to `agent-server.ts` to `runStep` to the SQLite and Redis adapters, then back to the load client. The client validates the literal expected order answer and tool name. At the end it reads SQLite counts. Every request must create one session, one customer row, and one assistant row. A non-2xx response, wrong answer, mismatched row count, or Redis failure that changes the answer makes the Job fail.
 
 ## Synthesis decision
 
 Two structurally different shapes were considered. The chosen shape is a stateless HTTP agent Service with two replicas, one SQLite HTTP owner, and a disposable Redis cache. It keeps the caller's interface at one `POST /turn` request while exercising the repository's turn logic and the shared storage boundary. It also lets the load client measure the network path and Kubernetes load balancing.
 
-An initial single Job called `runSupportTurn` directly for each turn and used SQLite and Redis services. That shape proved the dependency wiring but did not send HTTP requests to an agent pod or exercise more than one app replica. The Service design keeps its direct use of `runSupportTurn` and its answer checks, then adds the request boundary. A full local replacement for Supabase and the external model would exercise more of the app, but it would require implementing the entire catalog and session contract in a second database adapter. That would make the experiment's differences from production harder to interpret.
+An initial single Job called `runSupportTurn` directly for each turn and used SQLite and Redis services. That shape proved the dependency wiring but did not send HTTP requests to an agent pod or exercise more than one app replica. The current Service retains the answer checks and uses the durable worker. A full local replacement for Supabase and the external model would exercise more of the app, but it would require implementing the entire catalog and session contract in a second database adapter. That would make the experiment's differences from production harder to interpret.
 
 Parallel architect candidates could not complete because the agent service reported a usage limit. This synthesis is a sequential comparison, so an independent design verdict remains open.
 
@@ -113,11 +113,13 @@ The namespace is `next-agent-load`. The script checks that the current context i
 ## Open questions and risks
 
 - How does the path behave when the SQLite pod restarts mid-run? The `emptyDir` design predicts data loss and a failed count check; this needs a fault injection run.
-- How much of the p95 time is SQLite serialization versus LangGraph work or the load client? Pod metrics and a second controlled run are needed before attribution.
+- How much of the p95 time is SQLite serialization versus driver work or the load client? Pod metrics and a second controlled run are needed before attribution.
 - Does Redis outage preserve all replies under this load? A targeted outage test must check both the replies and the `unavailable` count.
 - Should a later test cover two turns in one session and the other support tools? That needs a separate fixture contract.
 
-## Verification
+## Historical verification
+
+These numbers predate the durable driver migration. The current workload includes PostgreSQL checkpoint costs.
 
 The SQLite HTTP contract has tests for the atomic pair, idempotent retry, conflicting retry, and invalid input. The repository suite, typecheck, lint, and the 1,000-request Kubernetes run must pass before this design is accepted. The run report records observed values; it is not a throughput guarantee.
 

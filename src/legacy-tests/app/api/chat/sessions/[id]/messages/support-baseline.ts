@@ -1,11 +1,11 @@
 import { z } from "zod";
-import { sessionIdSchema, type SessionId } from "../../../../../../domain/session";
-import { parseTurn } from "../../../../../../domain/turn";
+import { sessionIdSchema, type SessionId } from "@/domain/session";
+import { parseTurn } from "@/domain/turn";
 import { submitTracedTurn } from "../../../../../../service/turn/submit-traced-turn";
-import type { CustomerToolCard } from "../../../../../../service/tool/customer-tool-cards";
+import type { CustomerToolCard } from "@/service/tool/customer-tool-cards";
 import { currentChatRuntime, type ChatRuntime } from "../../../runtime";
-import { ownerHash } from "../../../session-ownership";
-import { uiMessageStreamResponse } from "../../../ui-message-stream";
+import { ownerHash } from "@/app/api/chat/session-ownership";
+import { uiMessageStreamResponse } from "@/app/api/chat/ui-message-stream";
 
 const sendTurnBodySchema = z.strictObject({
   turnId: z.uuid(),

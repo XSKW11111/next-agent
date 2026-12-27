@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import type { AgentConfig } from "./agent-config";
+import type { AgentConfig } from "@/infra/agent-config";
 import { ContextBudgetExceeded, openRouterModel } from "./open-router-model";
 
 const config: AgentConfig = {

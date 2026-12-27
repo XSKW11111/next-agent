@@ -1,4 +1,4 @@
-import type { ChatRuntime } from "@/app/api/chat/runtime";
+import type { ChatRuntime } from "@/legacy-tests/app/api/chat/runtime";
 import { parseAgentConfig } from "@/infra/agent-config";
 import { debugOrderCatalog, type DebugOrderCase } from "@/infra/debug-catalog";
 import { parseLangSmithTraceConfig } from "@/infra/langsmith/trace-config";
@@ -6,11 +6,11 @@ import {
   memoryLangSmithRunsPort,
   type LangSmithRunsPort,
 } from "@/infra/langsmith/langsmith-runs-port";
-import { liveChatRuntime } from "@/infra/live-runtime";
+import { liveChatRuntime } from "@/legacy-tests/infra/live-runtime";
 import {
   createTurnTracingSession,
   type TurnTracingSession,
-} from "@/service/turn/submit-traced-turn";
+} from "@/legacy-tests/service/turn/submit-traced-turn";
 import type { OrderCatalog } from "@/service/business/order/lookup-order";
 
 export type DebugCatalogOverrides = {

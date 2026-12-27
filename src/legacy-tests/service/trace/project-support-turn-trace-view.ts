@@ -2,8 +2,8 @@ import type {
   SupportTurnTraceInput,
   SupportTurnTraceOutput,
   SupportTurnTraceView,
-} from "../../domain/support-turn-trace";
-import type { LangSmithRunsPort } from "../../infra/langsmith/langsmith-runs-port";
+} from "@/domain/support-turn-trace";
+import type { LangSmithRunsPort } from "@/infra/langsmith/langsmith-runs-port";
 import type { TurnCompletion } from "../agent/support-turn";
 import { buildTraceOutput } from "./build-trace-io";
 

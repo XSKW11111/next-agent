@@ -1,14 +1,14 @@
 import { expect, test } from "vitest";
-import { parse } from "../../domain/parse";
-import { sessionIdSchema, type Session, type SessionId, type UnmatchedOrderStreak } from "../../domain/session";
-import type { ProposalStore } from "../business/handoff/handoff";
-import type { OrderCatalog, OrderStreakStore } from "../business/order/lookup-order";
-import type { ProductSearchDependencies } from "../business/product/search-products";
-import type { EarlyRisersCodeStore } from "../business/promotion/claim-early-risers";
+import { parse } from "@/domain/parse";
+import { sessionIdSchema, type Session, type SessionId, type UnmatchedOrderStreak } from "@/domain/session";
+import type { ProposalStore } from "@/service/business/handoff/handoff";
+import type { OrderCatalog, OrderStreakStore } from "@/service/business/order/lookup-order";
+import type { ProductSearchDependencies } from "@/service/business/product/search-products";
+import type { EarlyRisersCodeStore } from "@/service/business/promotion/claim-early-risers";
 import type { ScriptedModel, SupportTurnDependencies } from "../agent/support-turn";
 import { projectSupportTurnTraceView } from "../trace/project-support-turn-trace-view";
-import type { MessageStore, SequenceUpdate, TurnMessage } from "./message-store";
-import { memoryLangSmithRunsPort } from "../../infra/langsmith/langsmith-runs-port";
+import type { MessageStore, SequenceUpdate, TurnMessage } from "@/service/turn/message-store";
+import { memoryLangSmithRunsPort } from "@/infra/langsmith/langsmith-runs-port";
 import { createTurnTracingSession, submitTracedTurn } from "./submit-traced-turn";
 
 const sessionId = "11111111-1111-4111-8111-111111111111";

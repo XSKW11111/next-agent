@@ -1,8 +1,8 @@
-import { parseTurn, type Turn } from "../../domain/turn";
+import { parseTurn, type Turn } from "@/domain/turn";
 import { runSupportTurn, type ScriptedModel, type SupportTurnDependencies } from "../agent/support-turn";
-import { customerToolCards, type ToolCardStore } from "../tool/customer-tool-cards";
-import type { MessageStore, TurnMessage } from "./message-store";
-import { priorContext } from "./prior-messages";
+import { customerToolCards, type ToolCardStore } from "@/service/tool/customer-tool-cards";
+import type { MessageStore, TurnMessage } from "@/service/turn/message-store";
+import { priorContext } from "@/service/turn/prior-messages";
 
 export type SubmitTurnResult =
   | { readonly kind: "reply"; readonly reply: string }

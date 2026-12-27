@@ -1,29 +1,29 @@
 import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import { z } from "zod";
-import { handoffResultSchema, type HandoffResult } from "../../domain/handoff";
-import { parse } from "../../domain/parse";
+import { handoffResultSchema, type HandoffResult } from "@/domain/handoff";
+import { parse } from "@/domain/parse";
 import {
   sessionIdSchema,
   type SessionId,
   type UnmatchedOrderStreak,
-} from "../../domain/session";
-import { finalizeSupportAnswer } from "../answer/finalize-support-answer";
-import { runToolRound, type ToolCall, type ToolName } from "../tool/run-tool-round";
-import type { SupportTurnTraceChunkPlan } from "../../domain/support-turn-trace";
+} from "@/domain/session";
+import { finalizeSupportAnswer } from "@/service/answer/finalize-support-answer";
+import { runToolRound, type ToolCall, type ToolName } from "@/service/tool/run-tool-round";
+import type { SupportTurnTraceChunkPlan } from "@/domain/support-turn-trace";
 import {
   maxCallsPerChunk,
   planToolChunk,
   skippedChecksSentence,
-} from "../tool/tool-chunk-plan";
-import { runSupportTool, type SupportToolDependencies } from "../tool/support-tools";
-import type { StoredSupportMessage } from "../turn/prior-messages";
+} from "@/service/tool/tool-chunk-plan";
+import { runSupportTool, type SupportToolDependencies } from "@/service/tool/support-tools";
+import type { StoredSupportMessage } from "@/service/turn/prior-messages";
 import {
   compactHistory,
   contextWindowTokens,
   type CompactMessage,
   type RunningSummary,
-} from "./context-summary";
-import { supportSystemPrompt } from "./prompts/system";
+} from "@/service/agent/context-summary";
+import { supportSystemPrompt } from "@/service/agent/prompts/system";
 
 const defaultMaxToolRounds = 6;
 

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { liveChatRuntime } from "@/infra/live-runtime";
+import { liveChatRuntime } from "@/legacy-tests/infra/live-runtime";
 
 const validEnv = {
   OPENROUTER_API_KEY: "test-key",
