@@ -263,10 +263,12 @@ async function checkpoint(
   });
 }
 
-async function perform(pool: Pool, lease: Lease, runtime: Runtime, job: External) {
+const leaseHealth = z.object({ renew: z.boolean() }).optional();
+
+async function perform(pool: Pool, lease: Lease, runtime: Runtime, job: External, deadline: number) {
   const started = Date.now();
   const cancellation = new AbortController();
-  const signal = AbortSignal.any([AbortSignal.timeout(45000), cancellation.signal]);
+  const signal = AbortSignal.any([AbortSignal.timeout(Math.max(0, deadline - started)), cancellation.signal]);
   // An abort is advisory. The commit still compares versions if a provider
   // ignores cancellation or an update races the final poll.
   let waiting = false;
@@ -275,10 +277,23 @@ async function perform(pool: Pool, lease: Lease, runtime: Runtime, job: External
     waiting = true;
     try {
       const active = await pool.query(
-        "select from agent_turns where id=$1 and epoch=$2 and status='running' and input_seq=$3 and lease_until>clock_timestamp()",
+        `select lease_until < clock_timestamp()+interval '30 seconds' as renew
+         from agent_turns where id=$1 and epoch=$2 and status='running' and input_seq=$3 and lease_until>clock_timestamp()`,
         [lease.id, lease.epoch, lease.input_seq],
       );
-      if (!active.rowCount) cancellation.abort();
+      const health = leaseHealth.parse(active.rows[0]);
+      if (!health) cancellation.abort();
+      // A slower provider can outlive one lease. Never revive a stale owner
+      // or delay recovery once the original process stops polling.
+      if (health?.renew && !signal.aborted) {
+        const renewed = await pool.query(
+          `update agent_turns set lease_until=clock_timestamp()+interval '60 seconds'
+           where id=$1 and epoch=$2 and status='running' and input_seq=$3
+             and lease_until>clock_timestamp() and version=$4`,
+          [lease.id, lease.epoch, lease.input_seq, lease.version],
+        );
+        if (!renewed.rowCount) cancellation.abort();
+      }
     } catch {
       cancellation.abort();
     } finally {
@@ -344,11 +359,13 @@ export async function runStep(pool: Pool, runtime: Runtime): Promise<boolean> {
   const lease = await claim(pool);
   if (!lease) return false;
   let job: External | undefined;
+  let deadline = 0;
   const committed = await checkpoint(pool, lease, runtime, async (db, current, state, book) => {
     return prepare(db, current, state, runtime, book, (next) => {
       job = next;
+      deadline = book.shared.startedAt + (runtime.limits ?? limits).durationMs;
     });
   });
-  if (committed && job) await perform(pool, { ...lease, version: lease.version + 1 }, runtime, job);
+  if (committed && job) await perform(pool, { ...lease, version: lease.version + 1 }, runtime, job, deadline);
   return true;
 }
