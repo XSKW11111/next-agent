@@ -1,15 +1,24 @@
 import { z } from "zod";
-import { finalizeSupportAnswer } from "../answer/finalize-support-answer";
+import {
+  parseSupportReceipt,
+  publishSupportAnswer,
+  publishSupportReceipts,
+  type SupportReceipt,
+} from "../answer/support-receipts";
 import { supportSystemPrompt } from "../agent/prompts/system";
 import type { Decide, ModelTool } from "../harness/contracts";
 import type { Runtime } from "../harness/extension";
 import type { RunState } from "../harness/state";
+import { contactQuestion, invitation, promotionInstructions, supportIntent } from "./support-intent";
+import { outageSentence } from "../answer/finalize-support-answer";
 import type { supportFixture } from "./support-fixture";
 
 function tool(name: string, description: string, schema: z.ZodType): ModelTool {
   return { name, description, parameters: z.toJSONSchema(schema) };
 }
 const order_number = z.string().optional();
+const claimArgs = z.strictObject({ request: z.string().trim().min(1) });
+const handoffArgs = z.strictObject({ contact_email: z.string(), reason: z.string(), order_number });
 const tools = [
   tool(
     "lookup_order",
@@ -27,79 +36,138 @@ const tools = [
   ),
   tool(
     "claim_early_risers",
-    "Claim the local promotion on explicit request.",
-    z.strictObject({ request: z.string(), email: z.string().optional() }),
+    "Check Early Risers eligibility and claim for this session on explicit request or acceptance. Only the customer request is needed.",
+    claimArgs,
   ),
   tool(
     "capture_handoff",
     "Propose a handoff for review.",
-    z.strictObject({ contact_email: z.string(), reason: z.string(), order_number }),
+    handoffArgs,
   ),
 ];
 
-function auditSupport(state: RunState, draft: string) {
-  const payloads: unknown[] = [];
+function sessionClaim(args: unknown) {
+  // ADR 0004 keys the code by session and local day. Discard any invented identity.
+  return claimArgs.strip().safeParse(args).data;
+}
+
+function replyInstructions(payload: SupportReceipt) {
+  if (payload.kind === "handoff_proposed")
+    return 'The proposal awaits a decision. Use the exact button labels "Confirm" and "Cancel" with capital initials. No case has been opened.';
+  if (payload.kind !== "promotion_ineligible") return "";
+  if (payload.reason === "timezone_unresolved")
+    return "Explain that Early Risers could not verify the local time for this session. Name the promotion. No code was issued. Do not suggest retrying in this session.";
+  return "No Early Risers code was issued. Explain that the current local time is outside the returned window. Copy the window exactly.";
+}
+
+function isAction(name: string) {
+  return name === "claim_early_risers" || name === "capture_handoff";
+}
+
+function supportResults(state: RunState) {
+  const payloads: SupportReceipt[] = [];
   const missing = new Set<string>();
-  // Limit obligations to explicit requests in the current goal. An earlier
-  // lookup cannot establish the disposition of a new order.
-  const user =
-    state.history
-      .slice(state.turnStart)
-      .filter((message) => message.role === "user")
-      .at(-1)?.content ?? "";
+  const { user, promotion, handoff } = supportIntent(state);
   if (/\borders?\b/i.test(user) && /@/.test(user)) missing.add("lookup_order");
-  if (/\bclaim\b/i.test(user) && /early risers/i.test(user)) missing.add("claim_early_risers");
-  if (/\bperson\b/i.test(user) && /@/.test(user)) missing.add("capture_handoff");
+  if (promotion === "request" || promotion === "accept") missing.add("claim_early_risers");
+  if (handoff?.kind === "requested") missing.add("capture_handoff");
+  let rejectedAction = false;
   for (const batch of state.journal) {
     if (batch.goalVersion !== state.goalVersion || batch.superseded) continue;
     for (const operation of batch.operations) {
       if (!tools.some((tool) => tool.name === operation.call.name)) continue;
+      // Neither an unsolicited action nor a rejected duplicate creates a new obligation.
+      if (isAction(operation.call.name) && !missing.has(operation.call.name)) {
+        rejectedAction = true;
+        continue;
+      }
       if (operation.result === undefined) {
         missing.add(operation.call.name);
         continue;
       }
-      const result: unknown = JSON.parse(operation.result);
-      if (z.object({ kind: z.string() }).safeParse(result).success) {
+      const result = parseSupportReceipt(operation.call.name, JSON.parse(operation.result));
+      if (result) {
         payloads.push(result);
         missing.delete(operation.call.name);
       } else missing.add(operation.call.name);
     }
   }
-  return { missing: [...missing], text: finalizeSupportAnswer({ draft, toolPayloads: payloads }) };
+  return { missing: [...missing], payloads, promotion, handoff, rejectedAction } as const;
 }
 
 export function supportRuntime(decide: Decide, execute: ReturnType<typeof supportFixture>): Runtime {
   return {
     decide,
     tools,
-    instructions: supportSystemPrompt.replace("leave the draft empty", "reply with the outage sentence"),
+    instructions: supportSystemPrompt
+      .replace(
+        "The server does not append its own order, product, promotion, or handoff sentences.",
+        "The server publishes verified action receipts for promotion claims and handoffs, including accompanying reads.",
+      )
+      .replace("leave the draft empty", "reply with the outage sentence"),
     async read() {
       throw Error("Unscoped support read");
     },
     extension: {
-      async prepare() {
-        return { tools, instructions: "" };
+      async prepare(_, _lease, state) {
+        const { promotion, missing, payloads, handoff } = supportResults(state);
+        const guidance: string[] = payloads.map(replyInstructions);
+        if (!missing.includes("claim_early_risers") && (promotion === "request" || promotion === "accept"))
+          guidance.push("The promotion check has returned. Explain its result without calling it again.");
+        else guidance.push(promotionInstructions(promotion));
+        if (handoff?.kind === "needs-contact") guidance.push(contactQuestion);
+        if (payloads.length && !missing.length && payloads.every((result) => result.kind === "service_unavailable"))
+          guidance.push("Return only this outage message now: " + outageSentence);
+        return {
+          tools: tools.filter((tool) => !isAction(tool.name) || missing.includes(tool.name)),
+          instructions: guidance.filter(Boolean).join("\n"),
+        };
       },
-      async intercept(_, lease, _state, { call, operationId }) {
+      async intercept(_, lease, state, { call, operationId }) {
         // These fixture tools use only in-process stores. Complete inside the fenced
         // dispatch transaction to keep simulated effects out of the read retry path.
-        const result = await execute(call.name, JSON.parse(call.arguments), lease.id, operationId);
-        return { text: JSON.stringify(result), evidenceRefs: [operationId] };
+        let args: unknown = JSON.parse(call.arguments);
+        if (isAction(call.name)) {
+          const { missing, handoff } = supportResults(state);
+          if (!missing.includes(call.name))
+            return { text: JSON.stringify({ error: "No pending customer request" }), evidenceRefs: [] };
+          if (call.name === "capture_handoff") {
+            const parsed = handoffArgs.safeParse(args);
+            if (handoff?.kind !== "requested" || parsed.data?.contact_email.toLowerCase() !== handoff.contact)
+              return { text: JSON.stringify({ error: "Use the supplied contact email" }), evidenceRefs: [] };
+          } else {
+            args = sessionClaim(args);
+            if (!args)
+              return { text: JSON.stringify({ error: "Supply the customer request" }), evidenceRefs: [] };
+          }
+        }
+        const result = await execute(call.name, args, lease.id, operationId);
+        const receipt = parseSupportReceipt(call.name, result);
+        return { text: JSON.stringify(result), evidenceRefs: receipt ? [receipt.kind] : [] };
       },
       async consume() {
         throw Error("Unexpected support inbox payload");
       },
       async finish(_, _lease, state, effect) {
         if (effect.kind !== "finish") return effect;
-        const audit = auditSupport(state, effect.text);
-        if (audit.missing.length) {
+        const { promotion, handoff, missing, payloads, rejectedAction } = supportResults(state);
+        if (missing.length) {
           state.history.push({
             role: "system",
-            content: "Resolve missing tool results before answering: " + audit.missing.join(", "),
+            content: "Resolve missing tool results before answering: " + missing.join(", "),
           });
           return { kind: "yield" };
         }
-        return { kind: "finish", text: audit.text };
+        if (!payloads.length && handoff?.kind === "needs-contact") return { kind: "finish", text: contactQuestion };
+        if (!payloads.length && promotion === "explain") return { kind: "finish", text: invitation };
+        const text = promotion === "decline" || rejectedAction
+          ? publishSupportReceipts(payloads)
+          : publishSupportAnswer(effect.text, payloads);
+        // Only the two server responses above may create pending consent. Check the final
+        // text after filtering, since removing unsafe sentences can reveal a copied prompt.
+        if (text === invitation || text === contactQuestion)
+          return { kind: "finish", text: "No action was taken." };
+        return { kind: "finish", text };
       },
     },
   };
