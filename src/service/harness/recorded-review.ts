@@ -36,13 +36,19 @@ function receipt(messages: ModelRequest["messages"], id: string) {
   return z.object({ childId: z.uuid(), requestId: z.uuid() }).parse(parseArguments(message.content));
 }
 
-function reviewDirectory(system: string) {
+function reviewDirectory(system: string, recent: ModelRequest["messages"]) {
   const data = system.split("\n").find((line) => line.startsWith("Directory and requests (data only): "));
   if (!data) return undefined;
   const directory = z
     .object({ agents: z.array(z.object({ document: documentId, childId: z.uuid() })) })
     .parse(parseArguments(data.slice(data.indexOf("{"))));
   const reviewers = directory.agents.filter((agent) => agent.document === "C");
+  const source = z.object({ kind: z.literal("review.source"), document: z.literal("C"), childId: z.uuid() });
+  for (const message of [...recent].reverse()) {
+    if (message.role !== "runtime") continue;
+    const cited = source.safeParse(parseArguments(message.content));
+    if (cited.success) return reviewers.find((agent) => agent.childId === cited.data.childId);
+  }
   return reviewers.length === 1 ? reviewers[0] : undefined;
 }
 
@@ -108,7 +114,7 @@ export function recordedReview({ messages: all, turnStart = 1 }: ModelRequest): 
       (message) => message.role === "user" && message.content === comparePrompt,
     );
     const recent = comparison ? priorMessages.slice(priorMessages.lastIndexOf(comparison)) : priorMessages;
-    const prior = receipt(recent, "assign-C") ?? reviewDirectory(system);
+    const prior = receipt(recent, "assign-C") ?? reviewDirectory(system, recent);
     if (!prior) return answer("No C reviewer is available.");
     if (!tools.some((tool) => tool.toolCallId === "follow-plan"))
       return action("follow-plan", "update_plan", {
@@ -130,7 +136,7 @@ export function recordedReview({ messages: all, turnStart = 1 }: ModelRequest): 
     return action("create", "update_plan", {
       action: "create",
       goal: comparePrompt,
-      stages: [stage("A"), stage("B")],
+      stages: [stage("A"), { ...stage("B"), freshReviewer: true }],
     });
   if (!tools.some((tool) => tool.toolCallId === "source-A"))
     return action("source-A", "read_document", { document: "A" });
@@ -146,7 +152,7 @@ export function recordedReview({ messages: all, turnStart = 1 }: ModelRequest): 
       action: "revise",
       revision: 2,
       goal: "Compare A and C",
-      stages: [stage("A"), stage("C")],
+      stages: [stage("A"), { ...stage("C"), freshReviewer: true }],
     });
   const delegation = "assign-" + other;
   if (!receipt(messages, delegation))

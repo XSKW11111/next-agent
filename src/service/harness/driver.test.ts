@@ -5,11 +5,15 @@ import { z } from "zod";
 import { reserveChild } from "./budget";
 import { transaction, admit, createSession, events, claim } from "./store";
 import { runStep } from "./driver";
+import { drainInputs } from "./context";
 import { runSchema } from "./state";
+import { applyPlan } from "./plan";
 import type { Runtime } from "./extension";
 import type { ModelToolCall, ModelRequest } from "./contracts";
 import { duplicatePlan, interruptedSearch } from "./baseline";
+import { withApprovals } from "./approvals";
 import { children } from "./children";
+import { closeSession, retire } from "./child-directory";
 import { documents } from "./documents";
 import { comparePrompt, recordedReview, summaryPrompt } from "./recorded-review";
 
@@ -50,10 +54,329 @@ describe.skipIf(!connectionString)("step recovery", () => {
     await pool.query(await readFile("supabase/migrations/20261227000000_agent.sql", "utf8"));
     await pool.query(await readFile("supabase/migrations/20261227000050_agent_budget.sql", "utf8"));
     await pool.query(await readFile("supabase/migrations/20261227000100_agent_children.sql", "utf8"));
+    await pool.query(await readFile("supabase/migrations/20261227000200_agent_approvals.sql", "utf8"));
   });
   afterAll(async () => {
     await pool.query("drop schema " + schema + " cascade");
     await pool.end();
+  });
+  it("requires a scoped plan before a multi-record batch while allowing individual direct reads", async () => {
+    await start("Review these pilot records");
+    const reads: string[] = [];
+    const requests: ModelRequest[] = [];
+    const read = (id: string, document: string) => ({ id, name: "read_document", arguments: JSON.stringify({ document }) });
+    const decisions = [
+      reply("", [read("first", "B"), read("second", "C")]),
+      reply("", [read("single", "B")]),
+      reply("Finished a single record"),
+    ];
+    await drain({
+      ...documents,
+      extension: children,
+      read(input) {
+        reads.push(input.call.id);
+        return documents.read(input);
+      },
+      async decide(request) {
+        const next = decisions[requests.length];
+        requests.push(request);
+        if (!next) throw Error("Unexpected extra decision");
+        return next;
+      },
+    });
+    expect(reads).toEqual(["single"]);
+    expect(requests[0]?.messages[0]?.content).toContain("before any read_document");
+    expect(requests[1]?.messages.slice(-2)).toMatchObject([
+      { role: "tool", toolCallId: "first", content: expect.stringContaining("update_plan") },
+      { role: "tool", toolCallId: "second", content: expect.stringContaining("update_plan") },
+    ]);
+    expect(requests[1]?.messages[0]?.content).toContain('"eligibleEvidence":{}');
+  });
+
+  it("returns prerequisite evidence then the ready delegation without dispatching either forbidden read", async ({ onTestFinished }) => {
+    const { sessionId } = await start("Get a second review after checking the initial source");
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    const requests: ModelRequest[] = [];
+    const reads: string[] = [];
+    const call = (id: string, name: string, args: unknown) => ({ id, name, arguments: JSON.stringify(args) });
+    const decisions = [
+      reply("", [call("plan", "update_plan", {
+        action: "create", goal: "Check records",
+        stages: [
+          { id: "source", document: "C", description: "Read C", assignee: "parent", criteria: ["cost"], dependsOn: [] },
+          { id: "next", document: "A", description: "Review A", assignee: "reviewer", criteria: ["cost"], dependsOn: ["source"] },
+        ],
+      })]),
+      reply("", [call("proof", "read_document", { document: "C" }), call("blocked", "read_document", { document: "A" })]),
+      reply("", [call("done", "update_plan", { action: "complete", revision: 1, stageId: "source", evidence: ["proof"] })]),
+      reply("", [call("hidden", "read_document", { document: "A" })]),
+      reply("Stop here"),
+    ];
+    const agent: Runtime = {
+      ...documents,
+      extension: withApprovals(children),
+      read(input) {
+        reads.push(input.call.id);
+        return documents.read(input);
+      },
+      async decide(request) {
+        const next = decisions[requests.length];
+        requests.push(request);
+        if (!next) throw Error("Unexpected extra decision");
+        return next;
+      },
+    };
+    for (let step = 0; step < 20 && requests.length < decisions.length; step++) await runStep(pool, agent);
+    expect(reads).toEqual(["proof"]);
+    expect(requests[2]?.messages.at(-1)).toMatchObject({ role: "tool", toolCallId: "blocked" });
+    expect(JSON.parse(requests[2]?.messages.at(-1)?.content ?? "{}")).toMatchObject({
+      error: expect.stringContaining("update_plan"),
+      blockedBy: ["source"],
+      expectedArguments: { action: "complete", revision: 1, stageId: "source", evidence: ["proof"] },
+    });
+    expect(requests[3]?.tools.map((tool) => tool.name)).not.toContain("read_document");
+    expect(requests[4]?.messages.at(-1)).toMatchObject({ role: "tool", toolCallId: "hidden" });
+    expect(JSON.parse(requests[4]?.messages.at(-1)?.content ?? "{}")).toMatchObject({
+      readyActions: [{ name: "run_agent", arguments: { stageId: "next", document: "A", task: "Review A" } }],
+    });
+  });
+
+  it("offers a valid plan for a returning reviewer without sending an unplanned message", async ({ onTestFinished }) => {
+    const { sessionId } = await start(comparePrompt);
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    const review = { ...documents, extension: withApprovals(children) };
+    await drain({ ...review, async decide(request) {
+      const decision = recordedReview(request);
+      if (!decision) throw Error("Unexpected review");
+      return decision;
+    } });
+    const reviewer = await pool.query(
+      "update agent_children set expires_at=clock_timestamp() where root_id=$1 returning child_id", [sessionId],
+    );
+    const childId = z.uuid().parse(reviewer.rows[0]?.child_id);
+    await admit(pool, owner, {
+      sessionId, lane: "next-turn", requestId: crypto.randomUUID(), text: "Have the same reviewer check the source",
+    });
+    const requests: ModelRequest[] = [];
+    const decisions = [
+      reply("", [{ id: "invalid", name: "update_plan", arguments: JSON.stringify({
+        action: "create", goal: "Verify B",
+        stages: [{ id: "B", document: "B", assignee: "reviewer", description: "Check B",
+          dependsOn: ["assign-B"], freshReviewer: true, criteria: ["source"] }],
+      }) }]),
+      reply("", [{ id: "early", name: "send_message", arguments: JSON.stringify({ childId }) }]),
+      reply("", [{ id: "read", name: "read_document", arguments: JSON.stringify({ document: "B" }) }]),
+      reply("Stop here"),
+    ];
+    await drain({ ...review, async decide(request) {
+      const decision = decisions[requests.length];
+      requests.push(request);
+      if (!decision) throw Error("Unexpected follow-up");
+      return decision;
+    } });
+    expect(requests[0]?.messages[0]?.content).toContain('"phase":"expired"');
+    expect(requests[0]?.messages[0]?.content).not.toContain("fresh stage");
+    expect(requests[1]?.messages.at(-1)?.content).toContain("Retry update_plan");
+    expect(requests[2]?.tools.map((tool) => tool.name)).not.toContain("send_message");
+    const result = JSON.parse(requests[2]?.messages.at(-1)?.content ?? "{}");
+    expect(result).toMatchObject({ error: expect.stringContaining("update_plan"), expectedArguments: {
+      action: "create", stages: [{ id: "B", document: "B", assignee: "reviewer", dependsOn: [] }],
+    } });
+    expect(JSON.parse(requests[3]?.messages.at(-1)?.content ?? "{}")).toMatchObject({
+      error: expect.stringContaining("update_plan"), expectedArguments: result.expectedArguments,
+    });
+    expect(requests[3]?.tools.map((tool) => tool.name)).not.toContain("send_message");
+    expect(result.expectedArguments.stages[0]).not.toHaveProperty("freshReviewer");
+    expect(requests[0]?.messages[0]?.content).toContain(JSON.stringify(result.expectedArguments));
+    expect(applyPlan(runSchema.parse({}), result.expectedArguments)).toHaveProperty("accepted", true);
+    expect((await pool.query("select from agent_requests where root_id=$1", [sessionId])).rowCount).toBe(1);
+  });
+
+  it("suggests only the cited handle and explains when that reviewer is closed", async ({ onTestFinished }) => {
+    const { sessionId } = await start(comparePrompt);
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    const agent: Runtime = {
+      ...documents, extension: withApprovals(children),
+      async decide(request) {
+        const decision = recordedReview(request);
+        if (!decision) throw Error("Unexpected review");
+        return decision;
+      },
+    };
+    const enqueue = (text: string) => admit(pool, owner, {
+      sessionId, lane: "next-turn", requestId: crypto.randomUUID(), text,
+    });
+    await drain(agent);
+    await enqueue(comparePrompt);
+    await drain(agent);
+    const rows = await pool.query(
+      `select r.child_id from agent_requests r join agent_turns t on t.id=r.parent_turn
+       where r.root_id=$1 and r.outcome='completed' order by t.position`, [sessionId],
+    );
+    const [earlier, latest] = z.tuple([z.uuid(), z.uuid()]).parse(rows.rows.map((row) => row.child_id));
+    await enqueue("Ask the reviewer to confirm their citation");
+    const lease = await claim(pool);
+    if (!lease) throw Error("No follow-up");
+    const state = runSchema.parse({});
+    await transaction(pool, (db) => drainInputs(db, lease, state, agent));
+    const prepare = () => transaction(pool, (db) => children.prepare(db, lease, state));
+    const attempt = (childId: string) => ({
+      id: "early", name: "send_message", arguments: JSON.stringify({ childId }),
+    });
+    const read = { id: "read", name: "read_document", arguments: JSON.stringify({ document: "B" }) };
+    const both = await prepare();
+    expect(both.explainUnavailable?.(read)).toContain("expectedArguments");
+    expect(both.explainUnavailable?.(attempt(latest))).toContain("expectedArguments");
+    expect(both.explainUnavailable?.(attempt(earlier))).not.toContain("expectedArguments");
+    await transaction(pool, (db) => retire(db, sessionId, latest));
+    const closed = await prepare();
+    expect(closed.instructions).not.toContain("Example update_plan arguments for a repeat review of B");
+    expect(closed.instructions).toContain("cited reviewer for B is unavailable");
+    expect(closed.explainUnavailable?.(read)).toContain("unavailable");
+    expect(closed.explainUnavailable?.(read)).not.toContain("expectedArguments");
+    for (const childId of [earlier, latest]) {
+      const denial = closed.explainUnavailable?.(attempt(childId));
+      expect(denial).toContain("unavailable");
+      expect(denial).not.toContain("expectedArguments");
+    }
+    const stage = { id: "B", document: "B", assignee: "reviewer", description: "Check B", criteria: ["source"], dependsOn: [] };
+    expect(applyPlan(state, { action: "create", goal: "Check B", stages: [stage] })).toHaveProperty("accepted", true);
+    await transaction(pool, (db) => retire(db, sessionId, earlier));
+    const noReviewers = await prepare();
+    expect(noReviewers.tools.map((tool) => tool.name)).toEqual([]);
+    expect(noReviewers.instructions).toContain("partial");
+    expect(applyPlan(state, {
+      action: "revise", revision: 1, goal: "Check B", stages: [{ ...stage, freshReviewer: true }],
+    })).toHaveProperty("accepted", true);
+    expect((await prepare()).tools.map((tool) => tool.name)).toEqual(["run_agent"]);
+  });
+
+  it("prioritizes a hidden read's actual prerequisite over another independent reviewer", async ({ onTestFinished }) => {
+    const { sessionId } = await start("Read B after a reviewer checks A, independently review C");
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    const parent: ModelRequest[] = [];
+    const call = (id: string, name: string, args: unknown) => reply("", [{ id, name, arguments: JSON.stringify(args) }]);
+    const stage = (document: string, assignee: string, dependsOn: string[]) => ({
+      id: document, document, assignee, dependsOn, description: "Review " + document, criteria: ["cost"],
+    });
+    const agent: Runtime = {
+      ...documents, extension: withApprovals(children),
+      async decide(request) {
+        if (request.messages[0]?.content.includes("independent reviewer of"))
+          return request.messages.at(-1)?.role === "tool" ? reply("Reviewed") : call("read", "read_document", { document: "A" });
+        parent.push(request);
+        if (parent.length === 1) return call("plan", "update_plan", {
+          action: "create", goal: "Review", stages: [stage("A", "reviewer", []), stage("B", "parent", ["A"]), stage("C", "reviewer", [])],
+        });
+        if (parent.length === 2) return call("proof", "run_agent", { stageId: "A", document: "A", task: "Check A" });
+        if (request.messages.at(-1)?.role === "runtime") return call("blocked", "read_document", { document: "B" });
+        if (request.messages.at(-1)?.content.includes("requestId")) {
+          const receipt = z.object({ requestId: z.uuid() }).parse(JSON.parse(request.messages.at(-1)?.content ?? "{}"));
+          return call("wait", "wait_agent", receipt);
+        }
+        return reply("Stop here");
+      },
+    };
+    for (let step = 0; step < 35; step++) {
+      await runStep(pool, agent);
+      const last = parent.at(-1)?.messages.at(-1);
+      if (last?.role === "tool" && last.toolCallId === "blocked") break;
+    }
+    expect(parent.at(-1)?.tools.map((tool) => tool.name)).not.toContain("read_document");
+    expect(JSON.parse(parent.at(-1)?.messages.at(-1)?.content ?? "{}")).toMatchObject({
+      blockedBy: ["A"], expectedArguments: { action: "complete", revision: 1, stageId: "A", evidence: ["proof"] },
+    });
+  });
+
+  it("keeps a replacement delegated and never dispatches a blocked read", async ({ onTestFinished }) => {
+    const { turnId, sessionId } = await start("Review a pair of records");
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    const reads: string[] = [];
+    const requests: ModelRequest[] = [];
+    const tools = (id: string, name: string, args: unknown) =>
+      reply("", [{ id, name, arguments: JSON.stringify(args) }]);
+    const stage = (document: string, assignee: string) => ({
+      id: document, document, assignee, criteria: ["delivery"], description: "Review " + document, dependsOn: [],
+    });
+    const own = stage("A", "parent");
+    const decisions = [
+      tools("plan", "update_plan", { action: "create", goal: "pair", stages: [own, stage("B", "reviewer")] }),
+      tools("forbidden", "read_document", { document: "B" }),
+      tools("own", "read_document", { document: "A" }),
+      reply("A is complete."),
+      tools("complete", "update_plan", { action: "complete", revision: 1, stageId: "A", evidence: ["own"] }),
+      tools("prior", "run_agent", { document: "B", task: "Review B", stageId: "B" }),
+      tools("revision", "update_plan", {
+        action: "revise", revision: 2, goal: "replacement",
+        stages: [own, { ...stage("C", "parent"), freshReviewer: false }],
+      }),
+      tools("blocked", "read_document", { document: "C" }),
+      tools("delegate", "run_agent", { document: "C", task: "Review C", stageId: "C" }),
+    ];
+    let steered = false;
+    const runtime: Runtime = {
+      ...documents,
+      extension: children,
+      read(input) {
+        reads.push(input.call.id);
+        return documents.read(input);
+      },
+      async decide(request) {
+        if (request.messages[0]?.content.includes("independent reviewer of")) return reply("Review failed");
+        const next = decisions[requests.length];
+        requests.push(request);
+        if (!next) throw Error("No more decisions");
+        return next;
+      },
+    };
+    for (let i = 0; i < 40; i++) {
+      if (!(await runStep(pool, runtime))) break;
+      const rows = await pool.query("select assignment from agent_requests where parent_turn=$1", [turnId]);
+      if (!steered && rows.rowCount) {
+        steered = true;
+        await admit(pool, owner, {
+          sessionId, lane: "next-step", requestId: crypto.randomUUID(),
+          targetTurnId: turnId, changeGoal: true, text: "Replace the delegated record with C",
+        });
+      }
+      if (rows.rowCount === 2) break;
+    }
+    expect(reads).toEqual(["own"]);
+    expect(requests[1]?.tools.find((tool) => tool.name === "run_agent")?.parameters).toMatchObject({
+      properties: { document: { enum: ["B"] } },
+    });
+    expect(requests[1]?.tools.find((tool) => tool.name === "read_document")?.parameters).toMatchObject({
+      properties: { document: { enum: ["A"] } },
+    });
+    expect(requests[4]?.messages.at(-1)).toMatchObject({
+      role: "system",
+      content: expect.stringContaining('{"action":"complete","revision":1,"stageId":"A","evidence":["own"]}'),
+    });
+    expect(requests[7]?.tools.map((tool) => tool.name)).not.toContain("read_document");
+    expect(requests[7]?.messages[0]?.content).toContain("Pilot Atlas");
+    expect(requests[7]?.messages.some((message) => message.role === "tool" && message.toolCallId === "prior")).toBe(false);
+    const parent = await pool.query("select state from agent_turns where id=$1", [turnId]);
+    const saved = runSchema.parse(parent.rows[0]?.state);
+    expect(saved.plan?.stages).toMatchObject([
+      { id: "A", status: "completed", citations: ["A#1"] },
+      { id: "C", status: "pending", assignee: "reviewer" },
+    ]);
+    expect(saved.history.filter((message) => message.role === "tool").map((message) => message.toolCallId))
+      .toEqual(["plan", "forbidden", "own", "complete", "prior", "revision", "blocked", "delegate"]);
+    expect(saved.evidence).toEqual({});
+    expect((await pool.query(
+      "select assignment,outcome from agent_requests where parent_turn=$1 order by assignment", [turnId],
+    )).rows).toEqual([{ assignment: "B", outcome: "cancelled" }, { assignment: "C", outcome: null }]);
   });
   it("feeds back accepted and rejected baseline plan calls with their exact IDs", async () => {
     const { sessionId } = await start(duplicatePlan.request[0].content);
@@ -183,6 +506,40 @@ describe.skipIf(!connectionString)("step recovery", () => {
       ],
     ]);
   });
+  it("renders only a simple, unsteered summary of the immediately preceding verified comparison", async ({ onTestFinished }) => {
+    const { sessionId } = await start(comparePrompt);
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    await drain({ ...documents, extension: children, async decide(request) {
+      const decision = recordedReview(request);
+      if (!decision) throw Error("Unexpected comparison");
+      return decision;
+    } });
+    await admit(pool, owner, {
+      sessionId, lane: "next-turn", requestId: crypto.randomUUID(), text: "Please recap the comparison.",
+    });
+    const lease = await claim(pool);
+    if (!lease) throw Error("Missing follow-up");
+    const state = runSchema.parse({});
+    await transaction(pool, (db) => drainInputs(db, lease, state, { ...runtime, extension: children }));
+    const draft = "Pilot A was cancelled, while the shipping project took 12 days, cost $420 and needed two reviewers.";
+    const publish = (overrides = {}) => transaction(pool, (db) =>
+      children.finish(db, lease, { ...state, ...overrides }, { kind: "finish", text: draft }),
+    );
+    expect(await publish()).toEqual({ kind: "finish", text:
+      "A §1. Pilot Atlas delivered in 12 days, cost $420 and required two reviewers. B §1. Pilot Birch delivered in 17 days, cost $370 and required three reviewers.",
+    });
+    for (const overrides of [
+      { previousTurnFailed: true }, { previousCitations: ["A#1"] }, { toolCount: 1 },
+      { history: [...state.history, { role: "user", content: "Include prices only" }] },
+      { history: [...state.history.slice(0, state.turnStart), { role: "user", content: "Recap in a table" }] },
+    ]) expect(await publish(overrides)).toEqual({ kind: "finish", text: draft });
+    expect(await transaction(pool, (db) => children.finish(db, lease, state, { kind: "fail", text: draft })))
+      .toEqual({ kind: "fail", text: draft });
+    expect(state.evidence).toEqual({});
+  });
+
   it("keeps confirmed review references in a failed turn summary without reusing findings or grants", async () => {
     const { sessionId } = await start(comparePrompt);
     await admit(pool, owner, {

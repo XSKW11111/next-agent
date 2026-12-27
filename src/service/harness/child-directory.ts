@@ -2,9 +2,9 @@ import type { Pool, PoolClient } from "pg";
 import { z } from "zod";
 import { deliver, enqueue, lockFamily, publish, transaction, type Lease } from "./store";
 import { reserveChild } from "./budget";
-import { documentId } from "./documents";
+import { documentId, parseArguments } from "./documents";
 import type { Operation } from "./contracts";
-import { reservedCall, type RunState } from "./state";
+import { reservedCall, type Plan, type RunState } from "./state";
 import { readyStages } from "./plan";
 
 const request = z.object({
@@ -22,12 +22,16 @@ const entry = z.object({
   childId: z.uuid(),
   purpose: z.string(),
   document: documentId,
+  priorReview: z.boolean(),
   phase: z.enum(["active", "idle", "expired"]),
 });
 
 export async function directory(db: PoolClient, lease: Lease) {
   const rows = await db.query(
     `select c.child_id as "childId", c.purpose,c.document,
+ exists(select from agent_requests r join agent_turns t on t.id=r.parent_turn and t.goal_version=r.goal_version
+   where r.child_id=c.child_id and r.parent_turn<>$2 and r.outcome='completed'
+   and jsonb_array_length(r.evidence)>0) as "priorReview",
  case when c.idle_since is null then 'active' when c.expires_at<=clock_timestamp() then 'expired' else 'idle' end as phase
  from agent_children c join agent_sessions s on s.id=c.child_id
  where c.root_id=$1 and not s.closed and not exists(
@@ -36,6 +40,71 @@ export async function directory(db: PoolClient, lease: Lease) {
     [lease.root_id, lease.id, lease.goal_version],
   );
   return z.array(entry).parse(rows.rows);
+}
+
+export async function activity(db: PoolClient, lease: Lease) {
+  const result = await db.query(
+    `select request_id as "requestId",child_id as "childId",assignment,outcome,tool_call_id as "callId"
+ from agent_requests where parent_turn=$1 and goal_version=$2 order by child_turn`,
+    [lease.id, lease.goal_version],
+  );
+  return z
+    .array(
+      z.object({
+        requestId: z.uuid(),
+        childId: z.uuid(),
+        assignment: z.string(),
+        outcome: z.string().nullable(),
+        callId: z.string(),
+      }),
+    )
+    .parse(result.rows);
+}
+
+const source = z.object({ kind: z.literal("review.source"), document: documentId, childId: z.uuid() });
+
+export function citedReviewer(state: RunState, document: string) {
+  for (let index = state.turnStart - 1; index >= 0; index--) {
+    const message = state.history[index];
+    if (message?.role !== "runtime") continue;
+    const receipt = source.safeParse(parseArguments(message.content));
+    if (receipt.success && receipt.data.document === document) return receipt.data.childId;
+  }
+}
+
+export function canRecontact(state: RunState, agent: z.infer<typeof entry>) {
+  const cited = citedReviewer(state, agent.document);
+  return !cited || (agent.priorReview && agent.childId === cited);
+}
+
+export function canMessage(
+  stage: Plan["stages"][number],
+  agent: z.infer<typeof entry>,
+  assigned: Awaited<ReturnType<typeof activity>>,
+  state: RunState,
+) {
+  if (stage.assignee === "parent" || stage.document !== agent.document) return false;
+  const existing = assigned.filter((request) => request.assignment === stage.id && request.outcome !== "failed");
+  if (!existing.length) return !stage.freshReviewer && canRecontact(state, agent);
+  if (!existing.some((request) => request.childId === agent.childId)) return false;
+  for (let i = state.history.length - 1; i >= state.turnStart; i--) {
+    const message = state.history[i];
+    if (message?.role === "user") break;
+    if (message?.role === "tool" && existing.some((request) => request.callId === message.toolCallId))
+      return false;
+  }
+  return true;
+}
+
+export function needsNewReviewer(
+  stage: Plan["stages"][number],
+  agents: Awaited<ReturnType<typeof directory>>,
+  state: RunState,
+) {
+  if (stage.assignee === "parent" || !stage.document) return false;
+  if (stage.freshReviewer) return true;
+  return !citedReviewer(state, stage.document) &&
+    !agents.some((agent) => agent.priorReview && agent.document === stage.document);
 }
 
 export async function assignmentFor(db: PoolClient, lease: Lease) {
@@ -86,6 +155,7 @@ export async function reserve(
   )
     return undefined;
   if ("document" in input) {
+    if (!needsNewReviewer(stage, await directory(db, lease), state)) return undefined;
     const grants = state.delegations.filter((grant) => grant.active && grant.stageId === stage.id);
     if (grants.length) {
       const assigned = await db.query(
@@ -98,7 +168,10 @@ export async function reserve(
   const childId = "childId" in input ? input.childId : crypto.randomUUID();
   if ("childId" in input) {
     const known = (await directory(db, lease)).find((entry) => entry.childId === childId);
-    if (!known || known.document !== stage.document) return undefined;
+    const assigned = (await activity(db, lease)).filter((request) =>
+      state.delegations.some((grant) => grant.active && grant.requestId === request.requestId),
+    );
+    if (!known || !canMessage(stage, known, assigned, state)) return undefined;
     await db.query("savepoint delegation");
     await db.query(
       "update agent_children set idle_since=null,expires_at=null,expired_at=null where child_id=$1",

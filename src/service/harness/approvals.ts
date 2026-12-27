@@ -248,6 +248,7 @@ export function withApprovals(base?: Extension): Extension {
       const scope = (await base?.prepare(db, lease, state)) ?? { tools: [], instructions: "" };
       if (lease.root_id !== lease.session_id) return scope;
       return {
+        ...scope,
         tools: [...scope.tools, tool],
         instructions:
           scope.instructions +

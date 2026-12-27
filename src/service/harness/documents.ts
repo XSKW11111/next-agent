@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { Runtime, Observation } from "./extension";
+import type { RunState } from "./state";
 
 export const documentId = z.enum(["A", "B", "C"]);
 const documentsById = {
@@ -7,6 +8,28 @@ const documentsById = {
   B: { name: "Birch", days: 17, price: 370, reviewers: "three reviewers" },
   C: { name: "Cedar", days: 9, price: 510, reviewers: "one reviewer" },
 };
+
+export function sourceFacts(references: ReadonlySet<string>) {
+  return documentId.options.filter((id) => references.has(id + "#1")).map((id) => readDocument(id).text);
+}
+
+// Only a standalone summary of the preceding comparison has a fixed set
+// of facts. Leave additional requests and formatting choices to the model.
+export function comparisonSummary(state: RunState, draft: string) {
+  if (!state.previousComparison || state.previousTurnFailed || state.plan || state.toolCount ||
+      state.goalStart !== undefined || state.history.length !== state.turnStart + 1) return draft;
+  const request = state.history[state.turnStart];
+  if (request?.role !== "user") return draft;
+  const intent = request.content.trim().toLowerCase().replace(/\s+/g, " ")
+    .replace(/[.!?]$/, "")
+    .replace(/^(?:(?:can|could|would) you )?(?:please )?/, "")
+    .replace(/ in (?:one|a|a single|1) (?:short )?paragraph$/, "")
+    .replace(/ (?:it|this|that|the (?:comparison|results|previous answer))$/, "");
+  if (!/^(?:briefly )?(?:summari[sz]e|recap|(?:give me )?(?:a )?(?:(?:brief|short|concise) )?summary)$/.test(intent))
+    return draft;
+  const facts = sourceFacts(new Set(state.previousCitations));
+  return facts.length >= 2 ? facts.join(" ") : draft;
+}
 
 export function comparisonOrder(references: ReadonlySet<string>) {
   const ids = documentId.options.filter((id) => references.has(id + "#1"));
