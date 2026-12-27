@@ -1,0 +1,115 @@
+import { z } from "zod";
+import type { ModelTool } from "./contracts";
+import { assignment, planSchema, type RunState } from "./state";
+
+const proposal = z.strictObject({
+  goal: planSchema.shape.goal,
+  stages: z.array(assignment).min(1),
+});
+const create = proposal.extend({ action: z.literal("create") });
+const revision = z.int().positive();
+const revise = proposal.extend({ action: z.literal("revise"), revision });
+const resolve = z.strictObject({
+  action: z.literal("complete"),
+  revision,
+  stageId: assignment.shape.id,
+  evidence: z.array(z.string().min(1)).min(1),
+});
+const partial = resolve.extend({
+  action: z.literal("partial"),
+  gap: z.string().trim().min(1),
+  evidence: z.array(z.string().min(1)),
+});
+const action = z.discriminatedUnion("action", [create, revise, resolve, partial]);
+
+export function planTool(state: RunState): ModelTool {
+  const schema = !state.plan
+    ? create
+    : state.goalVersion !== state.plan.goalVersion
+      ? revise
+      : z.union([resolve, partial, revise]);
+  return {
+    name: "update_plan",
+    description:
+      "One action per decision. Use the current revision. Cite tool call IDs from eligible evidence. For partial work describe the gap.",
+    parameters: z.toJSONSchema(schema),
+  };
+}
+
+function validStages(stages: z.infer<typeof proposal>["stages"]) {
+  const remaining = new Map(stages.map((stage) => [stage.id, stage.dependsOn]));
+  if (remaining.size !== stages.length) return false;
+  const done = new Set<string>();
+  while (remaining.size) {
+    const next = Array.from(remaining).find(([, dependencies]) => dependencies.every((id) => done.has(id)));
+    if (!next) return false;
+    remaining.delete(next[0]);
+    done.add(next[0]);
+  }
+  return true;
+}
+
+export function readyStages(state: RunState) {
+  const plan = state.plan;
+  if (!plan || plan.goalVersion !== state.goalVersion) return [];
+  return plan.stages.filter(
+    (stage) =>
+      stage.status === "pending" &&
+      stage.dependsOn.every((id) => plan.stages.some((other) => other.id === id && other.status === "completed")),
+  );
+}
+
+export function applyPlan(state: RunState, raw: unknown) {
+  const current = state.plan;
+  const reject = (error: string) => ({ error, plan: current ?? null });
+  const parsed = action.safeParse(raw);
+  if (!parsed.success) return reject("invalid plan arguments");
+  const input = parsed.data;
+  if (input.action === "create" && current) return reject("plan already exists");
+  if (input.action !== "create" && input.revision !== current?.revision) return reject("wrong revision");
+  if (input.action === "create" || input.action === "revise") {
+    if (!validStages(input.stages)) return reject("duplicate, unknown or cyclic dependency");
+    if (current && current.goalVersion === state.goalVersion && input.goal !== current.goal)
+      return reject("goal change requires user authorization");
+    if (
+      current &&
+      current.stages.some(
+        (stage) =>
+          stage.status !== "pending" &&
+          !input.stages.some(
+            (candidate) =>
+              candidate.id === stage.id &&
+              candidate.description === stage.description &&
+              JSON.stringify(stage.criteria) === JSON.stringify(candidate.criteria) &&
+              JSON.stringify(stage.dependsOn) === JSON.stringify(candidate.dependsOn),
+          ),
+      )
+    )
+      return reject("retain resolved stages and their evidence");
+    state.plan = {
+      goal: input.goal,
+      revision: (current?.revision ?? 0) + 1,
+      goalVersion: state.goalVersion,
+      stages: input.stages.map((stage) => {
+        const prior = current?.stages.find(
+          (previous) => previous.id === stage.id && previous.status !== "pending",
+        );
+        return prior ?? { ...stage, status: "pending", evidence: [] };
+      }),
+    };
+    if (current) state.revisions++;
+  } else {
+    const stage = readyStages(state).find((candidate) => candidate.id === input.stageId);
+    if (!current || !stage) return reject("stage not ready");
+    const eligible = new Set([
+      ...Object.keys(state.evidence),
+      ...current.stages.filter((other) => stage.dependsOn.includes(other.id)).flatMap((other) => other.evidence),
+    ]);
+    if (input.evidence.some((id) => !eligible.has(id))) return reject("invalid stage evidence");
+    stage.status = input.action === "complete" ? "completed" : "partial";
+    stage.evidence = [...new Set(input.evidence)];
+    if (input.action === "partial") stage.gap = input.gap;
+    current.revision++;
+  }
+  return { accepted: true, plan: state.plan };
+}

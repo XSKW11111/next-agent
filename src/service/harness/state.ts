@@ -1,0 +1,67 @@
+import { z } from "zod";
+import { assistantMessageSchema, modelMessageSchema, modelToolCallSchema } from "./contracts";
+
+const key = z.string().regex(/^[\w.-]{1,96}$/);
+export const assignment = z.strictObject({
+  id: key,
+  description: z.string().trim().min(1),
+  dependsOn: z.array(key),
+  criteria: z.array(z.string().trim().min(1)).min(1),
+});
+
+export const planSchema = z.object({
+  revision: z.int().positive(),
+  goalVersion: z.int().positive(),
+  goal: z.string().trim().min(1),
+  stages: z
+    .array(
+      assignment.extend({
+        status: z.enum(["pending", "completed", "partial"]),
+        evidence: z.array(z.string()),
+        gap: z.string().optional(),
+      }),
+    )
+    .min(1),
+});
+
+export type Plan = z.infer<typeof planSchema>;
+
+const operationSchema = z
+  .object({
+    operationId: z.uuid(),
+    call: modelToolCallSchema,
+    status: z.enum(["pending", "started", "done"]),
+    result: z.string().optional(),
+    attempts: z.int().nonnegative().default(0),
+  })
+  .refine((operation) => (operation.status === "done") === (operation.result !== undefined));
+
+const decision = z.object({
+  message: assistantMessageSchema,
+  usage: z.record(z.string(), z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+  operations: z.array(operationSchema),
+  inputSeq: z.int(),
+  goalVersion: z.int(),
+  superseded: z.boolean(),
+  elapsedMs: z.int().nonnegative(),
+});
+
+export const runSchema = z.object({
+  turnStart: z.int().nonnegative().default(0),
+  history: z.array(modelMessageSchema).default([]),
+  plan: planSchema.optional(),
+  goalVersion: z.int().positive().default(1),
+  evidence: z.record(z.string(), z.array(z.string())).default({}),
+  journal: z.array(decision).default([]),
+  retries: z.int().nonnegative().default(0),
+  toolCount: z.int().nonnegative().default(0),
+  startedAt: z.int().optional(),
+  revisions: z.int().nonnegative().default(0),
+  remainingSpend: z.number().nonnegative().optional(),
+  reserved: z.number().nonnegative().default(0),
+  steps: z.int().nonnegative().default(0),
+  error: z.string().optional(),
+  awaitingDispatch: z.boolean().default(false),
+});
+export type RunState = z.infer<typeof runSchema>;

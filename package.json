@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "agent:worker": "tsx scripts/agent-worker.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "eval:live": "npx tsx scripts/live-eval.ts",

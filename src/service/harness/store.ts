@@ -222,7 +222,10 @@ export async function claim(pool: Pool, leaseMs = 60000) {
 }
 
 export type Effect =
-  { kind: "yield" } | { kind: "park"; requestId: string } | { kind: "finish" | "fail"; text: string };
+  | { kind: "hold" }
+  | { kind: "yield" }
+  | { kind: "park"; requestId: string }
+  | { kind: "finish" | "fail"; text: string };
 
 export async function advance(db: PoolClient, sessionId: string) {
   const next = await db.query(
@@ -259,6 +262,15 @@ export async function transition(
     if (!result.rowCount) return false;
     const current = leaseSchema.parse(result.rows[0]);
     const effect = await apply(db, current);
+    if (effect.kind === "hold") {
+      // Persist the intent before external I/O, keeping the same worker fenced.
+      await db.query("update agent_turns set state=$2,cursor_seq=$3,version=version+1 where id=$1", [
+        current.id,
+        current.state,
+        current.cursor_seq,
+      ]);
+      return true;
+    }
     const terminal = effect.kind === "finish" || effect.kind === "fail";
     const fresh = current.cursor_seq === current.input_seq;
     const park = effect.kind === "park" && fresh;
