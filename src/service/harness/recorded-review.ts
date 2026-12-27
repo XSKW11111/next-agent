@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { ModelDecision, ModelRequest } from "./contracts";
 import { parseArguments, documentId, readDocument } from "./documents";
 
+export const handoffPrompt = "Simulate a support handoff for DEMO-1 with a USD 12 refund.";
 export const comparePrompt =
   "Compare A and B on delivery time, cost and reviewers. Delegate the second review.";
 export const replacePrompt = "Use C instead of B.";
@@ -58,6 +59,18 @@ export function recordedReview({ messages: all, turnStart = 1 }: ModelRequest): 
         .reverse()
         .find((message) => message.role === "assistant" && !message.toolCalls.length)?.content ??
         "No prior comparison.",
+    );
+  }
+  if (latest === handoffPrompt || (users[0]?.content === handoffPrompt && latest === "Did it go through?")) {
+    if (latest === handoffPrompt && messages.at(-1)?.role === "user")
+      return action("demo-handoff", "request_handoff", { order: "DEMO-1", refundCents: 1200 });
+    const result = z
+      .object({ kind: z.literal("handoff.result"), outcome: z.string() })
+      .safeParse(
+        parseArguments(messages.filter((message) => message.role === "runtime").at(-1)?.content ?? ""),
+      );
+    return answer(
+      result.success ? "Synthetic handoff: " + result.data.outcome + "." : "No handoff was confirmed.",
     );
   }
   const followUp = users.some((input) => input.content === verifyPrompt);

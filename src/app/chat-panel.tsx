@@ -1,6 +1,7 @@
 "use client";
 
 import { useChat } from "@ai-sdk/react";
+import { ApprovalControls } from "./approval-controls";
 import { replayBatch, submission, transcript, type ChatEvent } from "./chat-events";
 import dynamic from "next/dynamic";
 import { useEffect, useRef, useState } from "react";
@@ -25,6 +26,7 @@ export function ChatPanel({ sessionId }: { sessionId: string }) {
 function ChatThread({ sessionId }: { sessionId: string }) {
   const endpoint = `/api/chat/sessions/${sessionId}/messages`;
   const { messages, setMessages } = useChat<ChatMessage>({ id: sessionId });
+  const [approvals, setApprovals] = useState<ReturnType<typeof transcript>["approvals"]>(new Map());
   const [active, setActive] = useState<string>();
   const [input, setInput] = useState("");
   const [ready, setReady] = useState(false);
@@ -75,6 +77,7 @@ function ChatThread({ sessionId }: { sessionId: string }) {
           if (next.length !== received.length) {
             const view = transcript(next);
             setMessages(view.messages);
+            setApprovals(view.approvals);
             setActive(view.active);
           }
           received = next;
@@ -138,6 +141,7 @@ function ChatThread({ sessionId }: { sessionId: string }) {
 
   return (
     <ChatLayout
+      approvals={approvals}
       messages={messages}
       sessionId={sessionId}
       canSend={canSend}
@@ -165,6 +169,7 @@ function ChatLayout({
   changeGoal,
   onChangeGoal,
   messages,
+  approvals,
   sessionId,
   canSend,
   input = "",
@@ -178,6 +183,7 @@ function ChatLayout({
   steer: string | undefined;
   onSteer: (target: string | undefined) => void;
   messages: readonly ChatMessage[];
+  approvals: ReturnType<typeof transcript>["approvals"];
   sessionId: string;
   canSend: boolean;
   input?: string;
@@ -193,6 +199,7 @@ function ChatLayout({
             <p className="text-sm text-muted">Ask to compare documents A, B and C.</p>
           ) : null}
           {messages.map((message) => {
+            const approval = approvals.get(message.id);
             const cards = toolCardsOf(message);
             const proposal = proposalOf(message);
             const align = message.role === "user" ? "end" : "start";
@@ -204,6 +211,7 @@ function ChatLayout({
                     {textFrom(message)}
                   </BubbleContent>
                 </Bubble>
+                {approval && canSend && <ApprovalControls sessionId={sessionId} card={approval} />}
                 {cards === undefined ? null : (
                   <div className="w-full max-w-[80%] self-start">
                     <ToolCards cards={cards} />
