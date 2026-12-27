@@ -2,36 +2,57 @@
 
 This package typechecks TypeScript, runs tests, and builds the Next.js app.
 
+## Run durable chat locally
+
+Use Node 22 and PostgreSQL. Install with `npm ci --legacy-peer-deps`. Export the values from [.env.example](.env.example) into both terminal sessions. The API and worker need the same `AGENT_DATABASE_URL`. Use a dedicated server role that owns the agent tables. The API checks the session cookie on admission and replay. Row security prevents direct access by unprivileged database roles.
+
+Apply each agent migration once in filename order. For manual setup on an empty local database, use a PostgreSQL URL accepted by both the client and psql.
+
+```sh
+for migration in supabase/migrations/*_agent*.sql; do
+  psql --dbname="$AGENT_DATABASE_URL" -v ON_ERROR_STOP=1 -f "$migration" || break
+done
+```
+
+Run `npm run dev` and open the local address shown by Next. In the second terminal start the worker with `AGENT_PROFILE=recorded npm run agent:worker`. The deterministic profile supports the comparison walkthrough below. Other prompts make a synthetic read and echo the latest user message. Set `AGENT_RECORDED_DELAY_MS=1500` to test steering during generation. Reload the chat to replay the persisted conversation. Disconnecting a browser leaves admitted work in PostgreSQL.
+
+To use the live OpenRouter adapter, supply `OPENROUTER_API_KEY` and `AI_MODEL` in the worker environment, then run `AGENT_PROFILE=openrouter npm run agent:worker`. This profile sends the selected context to OpenRouter and incurs provider charges. The worker reserves a spend estimate before generation. Reported cost reconciles the reservation. Missing cost or an interrupted response consumes the estimate.
+
+### Delegate a comparison and recover it
+
+Start a fresh session with `AGENT_RECORDED_DELAY_MS=1500 AGENT_CHILD_IDLE_MS=2000 AGENT_PROFILE=recorded npm run agent:worker`. The recorded profile follows four exact messages. The live profile makes its own decisions.
+
+1. Send “Compare A and B on delivery time, cost and reviewers. Delegate the second review.” as a new turn. The main agent records criteria and reads A.
+2. While B is running, apply “Use C instead of B.” to the current turn with goal replacement checked. The database fences the outstanding B request when it admits the correction.
+3. Queue “Summarize in one paragraph.” as a new turn. Reload to replay progress. To exercise crash recovery, stop the worker after C returns and restart it. A running lease becomes reclaimable after 60 seconds. Check for one comparison and one summary citing A §1 and C §1.
+4. After idle expiry send “Ask the same C reviewer to verify its citation.” in a new turn. Verify that the two completed C rows in `agent_requests` have the same child ID and distinct parent and child turn IDs. The reviewer restores its prior findings and can read only C.
+
+For delegated work, call `update_plan` before reading. The pilot reviewer rejects an entire batch of reads across multiple records until a document plan is in place. Individual reads remain available. Use the record letter as the stage ID and `document`. Use stage IDs in `dependsOn` and tool call IDs in `evidence`. Keep section references such as `A#1` out of IDs. If the plan fails schema validation, check the returned `issues` for field paths and corrections. The saved revision stays unchanged. If a revision includes saved stage status or evidence, the server can suggest editable `expectedArguments`. Resubmit the corrected revision to apply it.
+
+Set `assignee` to `parent` for a direct read or `reviewer` for a delegated stage. When steering replaces one delegated document with another, the new stage still requires a reviewer. If steering removes multiple records at once, reuse the replaced stage ID or explicitly assign its replacement to a reviewer. Creating or revising a plan does not contact the reviewer.
+
+A repeat review of a document defaults to `send_message` when a reviewer from a previous turn has evidence for it. The latest cited reviewer for that document takes precedence over earlier reviewers. If that reviewer has been closed, report the gap. A new independent review requires an explicit request. To reuse an idle or expired reviewer, first create a stage with `assignee: "reviewer"` and `dependsOn: []`, omitting `freshReviewer`. Once accepted, send the matching `childId`, `stageId` and `message`. For a new independent review of the same record, set `freshReviewer: true` on the plan stage to make `run_agent` available. A follow-up summary can use the preceding answer’s cited records. A new stage needs its own evidence.
+
+`AGENT_CHILD_IDLE_MS` defaults to 900000. The worker checkpoints each transition and releases runtime resources between steps. Expiry keeps the checkpoint. `close_agent` permanently retires a reviewer. A session-authenticated `DELETE /api/chat/sessions/{id}/messages` closes the entire family in one transaction. Both retain audit history.
+
+The browser receives server-sent events using `?after=<sequence>`. It resumes from the last contiguous event and discards repeats. The same endpoint returns JSON for replay. Tool acknowledgments and private child history stay out of the public progress stream. A later `child.result` has an immutable parent turn and goal version.
+
+For the deterministic PostgreSQL walkthrough and races, set `AGENT_TEST_DATABASE_URL` to a disposable database and run `npm test -- src/service/harness/children.test.ts`.
+
 ## Check the package
 
-Install dependencies, typecheck the sources, then run the test.
+Run `npm run typecheck`, `npm run lint`, `npm test` and `npm run build`. To include the PostgreSQL integration suites, export `AGENT_TEST_DATABASE_URL` for a disposable local database with schema creation privileges before running `npm test`. Each suite creates a randomly named schema, applies its migrations there and drops that schema on teardown. Suites requiring PostgreSQL skip when the variable is absent.
 
-1. Install dependencies.
+## Start a production build locally
 
-   ```bash
-   npm install
-   ```
+Run `npm start` after building. Keep the worker running in its own terminal.
 
-2. Typecheck the TypeScript sources.
+## Try an approval and restart locally
 
-   ```bash
-   npm run typecheck
-   ```
+After applying the agent migrations, start the web app and recorded worker above. Submit this exact request in a new chat.
 
-3. Run the test.
+> Simulate a support handoff for DEMO-1 with a USD 12 refund.
 
-   ```bash
-   npm test
-   ```
+The main agent's `request_handoff` tool pauses the turn. Review the order, amount and expiry in the transcript. Reload the page to restore the same request. Choose **Approve simulation** or **Decline**. The session owner has five minutes to decide. A correction to the active turn, a new goal, closure or expiry invalidates the card. Request changed or expired terms again for a fresh human decision.
 
-`npm test` calls `isReady` from `src/ready.ts` and expects `true`. It also calls `GET` from `src/app/api/health/route.ts` and expects status 200 and `{ "ok": true }`.
-
-## Build the app
-
-Run `npm run build`.
-
-## Open the app
-
-Run `npm start`. Open `/`. The page shows the text next-agent.
-
-`GET /api/health` returns status 200 and `{ "ok": true }`.
+The tool only supports DEMO-1 and an optional simulated refund of USD 0.01 to 100.00. Use zero cents for support alone. Each session can dispatch one handoff for the order. The operation UUID identifies the LangGraph thread and the synthetic receipt. PostgreSQL stores the latest checkpoint and pending writes with the operation. The web process commits the local simulated receipt and dispatch checkpoint together. Restarting the worker reconciles the receipt and wakes the originating turn. A missing or inconsistent receipt leaves an unresolved outcome for manual review and blocks further dispatch for the order. The simulator has no external payment or support connection.

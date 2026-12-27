@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "agent:worker": "tsx scripts/agent-worker.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "eval:live": "npx tsx scripts/live-eval.ts",
@@ -17,10 +18,10 @@
     "@a2ui/web_core": "^0.13.0",
     "@ai-sdk/react": "^4.0.140",
     "@base-ui/react": "^1.9.0",
-    "@langchain/langgraph": "^1.4.21",
     "@radix-ui/react-slot": "^1.4.0",
     "@supabase/supabase-js": "^2.117.3",
     "@tailwindcss/postcss": "^4.3.3",
+    "@types/pg": "^8.23.1",
     "ai": "^7.0.137",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -29,6 +30,7 @@
     "langsmith": "^0.10.8",
     "lucide-react": "^1.55.0",
     "next": "16.4.0",
+    "pg": "^8.23.1",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "shadcn": "^4.21.4",
@@ -38,6 +40,7 @@
     "zod": "^4.6.5"
   },
   "devDependencies": {
+    "@langchain/langgraph": "^1.4.21",
     "@types/node": "26.6.4",
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
