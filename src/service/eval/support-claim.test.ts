@@ -284,4 +284,21 @@ describe.skipIf(!connectionString)("session promotion consent", () => {
     });
     expect(await ask("Which skis are in stock?")).toBe("Summit Pro X Skis has 3 in stock.");
   });
+
+  it("publishes the exact masked alternatives and offers a person only at the second miss", async () => {
+    const { ask, execute } = await conversation(async ({ messages }) => {
+      if (messages.at(-1)?.role === "user")
+        return reply("", [{
+          id: crypto.randomUUID(),
+          name: "lookup_order",
+          arguments: JSON.stringify({ email: "jane.smith@example.com", order_number: "#W999" }),
+        }]);
+      return reply("Other orders end in 02 and 03. Send a contact email for a handoff.");
+    });
+    const inquiry = "Where is order #W999? My email is jane.smith@example.com.";
+    const miss = "No order matches that number. Other orders on file include ***02, ***03.";
+    expect(await ask(inquiry)).toBe(miss);
+    expect(await ask(inquiry)).toBe(miss + " You can ask for help from a person.");
+    expect(execute.mock.calls.map(([name]) => name)).toEqual(["lookup_order", "lookup_order"]);
+  });
 });

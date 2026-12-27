@@ -3,6 +3,7 @@ import { handoffResultSchema } from "../../domain/handoff";
 import { orderLookupSchema } from "../../domain/order";
 import { productSchema } from "../../domain/product";
 import { promotionResultSchema } from "../../domain/promotion";
+import { personOffer, unmatchedOrderStreakSchema } from "../../domain/session";
 import { finalizeSupportAnswer } from "./finalize-support-answer";
 
 const catalogResult = z.union([
@@ -14,7 +15,13 @@ const catalogResult = z.union([
   z.object({ kind: z.enum(["filters_rejected", "request_rejected"]) }),
 ]);
 const [found, missed] = orderLookupSchema.options;
-const orderResult = z.union([found.strip(), missed.strip()]);
+const orderResult = z.union([
+  found.strip(),
+  missed.strip().extend({
+    unmatched_order_count: unmatchedOrderStreakSchema.optional(),
+    handoff_eligible: z.boolean().optional(),
+  }),
+]);
 const unavailable = z.strictObject({ kind: z.literal("service_unavailable"), tool: z.string() });
 
 export function parseSupportReceipt(name: string, payload: unknown) {
@@ -51,8 +58,10 @@ function receiptText(receipt: SupportReceipt): string {
         const tracking = order.tracking.kind === "tracked" ? " " + order.tracking.trackingUrl : "";
         return `${order.orderNumber} is ${order.status}.${tracking}`;
       }).join(" ");
-    case "order_not_found":
-      return receipt.message;
+    case "order_not_found": {
+      const masks = receipt.otherOrders.map((order) => order.orderNumber);
+      return masks.length ? receipt.message + " Other orders on file include " + masks.join(", ") + "." : receipt.message;
+    }
     case "products_found": {
       const stock = (row: z.infer<typeof productSchema>) => `${row.name} has ${row.stockLevel} in stock.`;
       if (receipt.products.length) return receipt.products.map(stock).join(" ");
@@ -94,8 +103,18 @@ function restoreOrderLabels(draft: string, receipts: readonly SupportReceipt[]) 
 
 export function publishSupportReceipts(toolPayloads: readonly SupportReceipt[]) {
   if (!toolPayloads.length) return "No action was taken.";
-  const draft = [...new Set(toolPayloads.map(receiptText))].join(" ");
-  return finalizeSupportAnswer({ draft, toolPayloads });
+  const facts = new Set(toolPayloads.map(receiptText));
+  const lastLookup = toolPayloads
+    .filter((row) => row.kind === "orders_found" || row.kind === "order_not_found")
+    .at(-1);
+  if (
+    lastLookup?.kind === "order_not_found" &&
+    lastLookup.handoff_eligible &&
+    lastLookup.unmatched_order_count !== undefined &&
+    personOffer(lastLookup.unmatched_order_count).kind === "person_offer" &&
+    !toolPayloads.some((row) => row.kind === "handoff_proposed")
+  ) facts.add("You can ask for help from a person.");
+  return finalizeSupportAnswer({ draft: [...facts].join(" "), toolPayloads });
 }
 
 function describesAction(draft: string) {
@@ -112,7 +131,8 @@ function describesAction(draft: string) {
 export function publishSupportAnswer(draft: string, toolPayloads: readonly SupportReceipt[]) {
   // A mixed draft can claim success anywhere, including in a sentence about a read.
   // Publish the validated facts together without trusting any fragment of that draft.
-  if (toolPayloads.some(isAction)) return publishSupportReceipts(toolPayloads);
+  if (toolPayloads.some((row) => isAction(row) || row.kind === "order_not_found"))
+    return publishSupportReceipts(toolPayloads);
   const text = finalizeSupportAnswer({ draft: restoreOrderLabels(draft, toolPayloads), toolPayloads });
   if (describesAction(text)) return publishSupportReceipts(toolPayloads);
   return text;

@@ -82,3 +82,44 @@ it("keeps a question about opening a case while blocking a fabricated escalation
   expect(publishSupportAnswer(question, [])).toBe(question);
   expect(publishSupportAnswer("I have escalated this to our team.", [])).toBe("No action was taken.");
 });
+
+function missedOrder(streak: number, eligible: boolean) {
+  const receipt = parseSupportReceipt("lookup_order", {
+    kind: "order_not_found",
+    message: "No order matches that number.",
+    otherOrders: [{ orderNumber: "***AZ" }, { orderNumber: "***19" }],
+    unmatched_order_count: streak,
+    handoff_eligible: eligible,
+  });
+  if (!receipt) throw Error("Missing order receipt");
+  return receipt;
+}
+
+it("retains exact masks without allowing a premature person offer or invented order number", () => {
+  const draft = "Your other orders include #N119. Please share your email so a person can help.";
+  const expected = "No order matches that number. Other orders on file include ***AZ, ***19.";
+  expect(publishSupportAnswer(draft, [missedOrder(1, false)])).toBe(expected);
+  expect(publishSupportAnswer(draft, [missedOrder(1, true)])).toBe(expected);
+  expect(publishSupportAnswer(draft, [missedOrder(2, false)])).toBe(expected);
+  expect(publishSupportAnswer(draft, [missedOrder(2, true)])).toBe(
+    expected + " You can ask for help from a person.",
+  );
+});
+
+it("keeps mixed facts and does not offer a second handoff when one is pending", () => {
+  expect(publishSupportAnswer(falseSuccess, [missedOrder(2, true), products, pending])).toBe(
+    "No order matches that number. Other orders on file include ***AZ, ***19. " +
+    "Blue scarf has 2 in stock. Your request for a person is pending. Choose Confirm to open a case or Cancel to discard the request.",
+  );
+});
+
+it("withholds the offer after a later match resets the streak", () => {
+  const found = parseSupportReceipt("lookup_order", {
+    kind: "orders_found",
+    orders: [{ orderNumber: "#N805", status: "processing", tracking: { kind: "untracked" } }],
+  });
+  if (!found) throw Error("Missing matching order");
+  expect(publishSupportAnswer(falseSuccess, [missedOrder(2, true), found])).toBe(
+    "No order matches that number. Other orders on file include ***AZ, ***19. #N805 is processing.",
+  );
+});
