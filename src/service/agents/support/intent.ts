@@ -34,7 +34,10 @@ function requestsPerson(sentence: string) {
   const subject = command
     .replace(/^(?:i (?:want|need|would like)|i'd like) (?:to )?/i, "")
     .replace(/^(?:(?:speak|talk) (?:to|with)|connect me (?:to|with)|contact|request) /i, "");
-  return subject !== command && /^(?:an? )?(?:real )?(?:person|human|representative|agent|handoff)(?: (?:about|to|with|for|please)\b|[.!?,]|$)/i.test(subject);
+  const person = /^(?:an? )?(?:real )?(?:person|human|representative|agent|handoff)\b/i;
+  if (subject === command || !person.test(subject)) return false;
+  const qualifier = subject.replace(person, "").replace(/[.!?]+$/, "").trim();
+  return !qualifier || /^(?:please|to help me(?: \w+ my \w+)?|(?:about|with|for) (?:my|the) \w+)$/i.test(qualifier);
 }
 
 // A direct request grants only the action named by the customer. Unrecognized

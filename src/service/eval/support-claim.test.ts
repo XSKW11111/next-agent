@@ -370,6 +370,8 @@ describe.skipIf(!connectionString)("session promotion consent", () => {
     "I need a person. Never contact me. buyer@example.com",
     "I want a person. I withdraw my request. Contact me at buyer@example.com.",
     "I want a person. On second thought, leave it. buyer@example.com",
+    "My email is buyer@example.com. I want a person, but not anymore.",
+    "My email is buyer@example.com. I want a person to help me, actually no.",
     "I need a human translation. buyer@example.com",
     "I need a person if the order fails. My email is buyer@example.com.",
   ])("does not propose an unsolicited handoff for %s", async (text) => {

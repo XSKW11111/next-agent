@@ -3,7 +3,7 @@ import { handoffReceipt } from "../../../domain/approval";
 import { modelToolCallSchema, type Decide } from "../../harness/contracts";
 import type { Runtime } from "../../harness/extension";
 import { withApprovals } from "./approvals";
-import { children } from "./children";
+import { liveReviewers } from "./children";
 import { documents, parseArguments } from "./documents";
 
 const completedReview = z.object({
@@ -31,7 +31,7 @@ function runtimeControl(content: string) {
 export function pilotAgent(decide: Decide): Runtime {
   return {
     ...documents,
-    extension: withApprovals(children),
+    extension: withApprovals(liveReviewers),
     instructions: [
       "Answer general questions directly in the user's requested format. Use the following tools only for relevant requests.",
       documents.instructions,

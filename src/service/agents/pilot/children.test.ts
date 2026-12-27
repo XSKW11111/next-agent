@@ -3,7 +3,7 @@ import { Pool } from "pg";
 import { z } from "zod";
 import { beforeAll, afterAll, describe, expect, it } from "vitest";
 import { admit, replay, createSession, claim, transition, transaction } from "../../harness/store";
-import { children } from "./children";
+import { children, liveReviewers } from "./children";
 import type { ModelRequest } from "../../harness/contracts";
 import { context, drainInputs } from "../../harness/context";
 import { closeSession } from "../../harness/child-directory";
@@ -87,6 +87,37 @@ describe.skipIf(!connectionString)("session family", () => {
   afterAll(async () => {
     await pool.query("drop schema " + schema + " cascade");
     await pool.end();
+  });
+  it("dispatches a ready reviewer before parent reads without blocking prerequisites", async ({ onTestFinished }) => {
+    const sessionId = crypto.randomUUID();
+    await createSession(pool, sessionId, owner);
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    await admit(pool, owner, { sessionId, lane: "next-turn", requestId: crypto.randomUUID(), text: "Delegate first" });
+    const lease = await claim(pool);
+    if (!lease || lease.session_id !== sessionId) throw Error("No comparison");
+    const state = runSchema.parse({});
+    const stages = ["A", "B"].map((id) => ({
+      id, document: id, assignee: id === "B" ? "reviewer" : "parent",
+      description: "Read " + id, criteria: ["source"], dependsOn: [],
+    }));
+    expect(applyPlan(state, { action: "create", goal: "compare", stages })).toHaveProperty("accepted");
+    const scope = () => transaction(pool, (db) => liveReviewers.prepare(db, lease, state));
+    const ready = await scope();
+    expect(ready.tools.map((tool) => tool.name)).toContain("run_agent");
+    expect(ready.tools.map((tool) => tool.name)).not.toContain("read_document");
+    const read = { name: "read_document", id: "read", arguments: JSON.stringify({ document: "A" }) };
+    expect(ready.explainUnavailable?.(read)).toContain("run_agent");
+    const refusal = await transaction(pool, (db) => liveReviewers.intercept(db, lease, state, {
+      operationId: crypto.randomUUID(), status: "pending", call: read,
+    }));
+    expect(refusal?.evidenceRefs).toEqual([]);
+    expect(applyPlan(state, {
+      action: "revise", revision: 1, goal: "compare",
+      stages: stages.map((stage) => stage.id === "B" ? { ...stage, dependsOn: ["A"] } : stage),
+    })).toHaveProperty("accepted");
+    expect((await scope()).tools.map((tool) => tool.name)).toContain("read_document");
   });
   it("offers only ready review stages until their prerequisites are complete", async () => {
     const { sessionId, lease, state } = await start();
