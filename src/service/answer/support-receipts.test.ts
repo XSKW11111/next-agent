@@ -64,3 +64,15 @@ it("keeps the filtered model response for read-only requests", () => {
     "A blue scarf is available.",
   );
 });
+
+it("preserves the catalog status label on the referenced order without rewriting other answers", () => {
+  const lookup = parseSupportReceipt("lookup_order", {
+    kind: "orders_found",
+    orders: [{ orderNumber: "#N805", status: "awaiting-pickup", tracking: { kind: "untracked" } }],
+  });
+  if (!lookup) throw Error("Invalid order lookup");
+  const draft = "#N805 is awaiting pickup. Bring the items awaiting pickup to the service desk.";
+  expect(publishSupportAnswer(draft, [lookup])).toBe(
+    "#N805 is awaiting-pickup. Bring the items awaiting pickup to the service desk.",
+  );
+});

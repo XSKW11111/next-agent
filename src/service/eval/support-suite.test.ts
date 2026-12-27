@@ -1,6 +1,8 @@
 import { Pool } from "pg";
 import { expect, it } from "vitest";
 import { z } from "zod";
+import { runSchema } from "../harness/state";
+import { supportRuntime } from "./support-runtime";
 import { runSuite } from "./support-suite";
 import { recordedSupport, supportFixture } from "./support-fixture";
 import { scoredLiveCases } from "./live-cases";
@@ -181,3 +183,41 @@ it.skipIf(!connectionString)(
   },
   30000,
 );
+
+it.skipIf(!connectionString)("reuses a claim after the customer stops repeating the email", async () => {
+  const pool = new Pool({ connectionString });
+  const db = await pool.connect();
+  try {
+    const sessionId = crypto.randomUUID();
+    const turns = ["Claim Early Risers for buyer@example.com.", "Claim Early Risers again."];
+    const execute = supportFixture({ id: "early-risers-inside", turns }, sessionId);
+    const runtime = supportRuntime(recordedSupport, execute);
+    const codes: string[] = [];
+    for (const content of turns) {
+      const state = runSchema.parse({ history: [{ role: "user", content }] });
+      const receipt = await runtime.extension?.intercept(
+        db,
+        {
+          id: crypto.randomUUID(), session_id: sessionId, root_id: sessionId,
+          epoch: 1, version: 1, input_seq: 1, cursor_seq: 1, goal_version: 1, state,
+        },
+        state,
+        {
+          operationId: crypto.randomUUID(),
+          status: "pending",
+          call: {
+            id: crypto.randomUUID(),
+            name: "claim_early_risers",
+            arguments: JSON.stringify({ request: content, email: "buyer@example.com" }),
+          },
+        },
+      );
+      if (!receipt) throw Error("Missing claim receipt");
+      codes.push(z.object({ code: z.string() }).parse(JSON.parse(receipt.text)).code);
+    }
+    expect(codes).toEqual([expect.stringMatching(/^EARLY-/), codes[0]]);
+  } finally {
+    db.release();
+    await pool.end();
+  }
+});
