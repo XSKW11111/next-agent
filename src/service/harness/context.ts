@@ -21,10 +21,10 @@ export async function drainInputs(db: PoolClient, lease: Lease, state: RunState,
       state.history = runSchema.parse(z.object({ state: z.unknown() }).parse(rows.rows[0]).state).history;
   }
   if (lease.cursor_seq === 0) state.turnStart = state.history.length;
-  const inbox = await db.query("select seq,payload from agent_inbox where turn_id=$1 and seq>$2 order by seq", [
-    lease.id,
-    lease.cursor_seq,
-  ]);
+  const inbox = await db.query(
+    "select seq,payload from agent_inbox where turn_id=$1 and seq>$2 order by seq",
+    [lease.id, lease.cursor_seq],
+  );
   const inputs = z.array(z.object({ seq: z.int(), payload: z.unknown() })).parse(inbox.rows);
   if (inputs.length !== lease.input_seq - lease.cursor_seq) throw Error("Inbox gap");
   state.goalVersion = lease.goal_version;
@@ -75,7 +75,8 @@ export function context(
     let previous = start - 1;
     while (previous > 0 && state.history[previous]?.role === "tool") previous--;
     const block = state.history.slice(previous, start);
-    if (previous < state.turnStart || block[0]?.role !== "user") remaining -= tokenCount(JSON.stringify(block));
+    if (previous < state.turnStart || block[0]?.role !== "user")
+      remaining -= tokenCount(JSON.stringify(block));
     if (remaining < 0) break;
     start = previous;
   }
@@ -86,5 +87,6 @@ export function context(
     ...state.history.slice(start),
   ];
   if (tokenCount(JSON.stringify([tools, ...chosen])) > hardTokens) return undefined;
-  return { messages: chosen, tools };
+  // Trimming places pinned active steering immediately after the system message.
+  return { messages: chosen, tools, turnStart: 1 + Math.max(0, state.turnStart - start) };
 }

@@ -4,7 +4,7 @@ import { deliver, enqueue, lockFamily, publish, transaction, type Lease } from "
 import { reserveChild } from "./budget";
 import { documentId } from "./documents";
 import type { Operation } from "./contracts";
-import type { RunState } from "./state";
+import { reservedCall, type RunState } from "./state";
 import { readyStages } from "./plan";
 
 const request = z.object({
@@ -72,17 +72,23 @@ export async function reserve(
     [operation.operationId, lease.id, lease.root_id, lease.goal_version],
   );
   if (existing.rowCount) return request.parse(existing.rows[0]);
+  if (reservedCall(state, operation.call.id)) return undefined;
   const available = readyStages(state);
   const stage = input.stageId
     ? available.find((candidate) => candidate.id === input.stageId)
     : available.length === 1
       ? available[0]
       : undefined;
-  if (!stage || state.goalVersion !== lease.goal_version) return undefined;
+  if (
+    !stage?.document ||
+    ("document" in input && input.document !== stage.document) ||
+    state.goalVersion !== lease.goal_version
+  )
+    return undefined;
   const childId = "childId" in input ? input.childId : crypto.randomUUID();
   if ("childId" in input) {
     const known = (await directory(db, lease)).find((entry) => entry.childId === childId);
-    if (!known) return undefined;
+    if (!known || known.document !== stage.document) return undefined;
     await db.query("savepoint delegation");
     await db.query(
       "update agent_children set idle_since=null,expires_at=null,expired_at=null where child_id=$1",
@@ -133,6 +139,13 @@ export async function reserve(
       turnId,
     ],
   );
+  state.delegations.push({
+    requestId,
+    stageId: stage.id,
+    document: stage.document,
+    callId: operation.call.id,
+    active: true,
+  });
   await publish(db, lease.root_id, lease.id, "progress", "Delegated a review");
   return request.parse(result.rows[0]);
 }

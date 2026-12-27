@@ -4,6 +4,7 @@ import { assistantMessageSchema, modelMessageSchema, modelToolCallSchema } from 
 const key = z.string().regex(/^[\w.-]{1,96}$/);
 export const assignment = z.strictObject({
   id: key,
+  document: key.optional(),
   description: z.string().trim().min(1),
   dependsOn: z.array(key),
   criteria: z.array(z.string().trim().min(1)).min(1),
@@ -53,6 +54,17 @@ export const runSchema = z.object({
   history: z.array(modelMessageSchema).default([]),
   plan: planSchema.optional(),
   goalVersion: z.int().positive().default(1),
+  delegations: z
+    .array(
+      z.object({
+        requestId: z.uuid(),
+        callId: z.string().min(1),
+        stageId: key,
+        document: key,
+        active: z.boolean(),
+      }),
+    )
+    .default([]),
   evidence: z.record(z.string(), z.array(z.string())).default({}),
   journal: z.array(decision).default([]),
   retries: z.int().nonnegative().default(0),
@@ -67,3 +79,14 @@ export const runSchema = z.object({
   awaitingDispatch: z.boolean().default(false),
 });
 export type RunState = z.infer<typeof runSchema>;
+
+export function unsafeCallId(id: string) {
+  return id === "prototype" || Object.hasOwn(Object.prototype, id);
+}
+export function reservedCall(state: RunState, id: string) {
+  return (
+    unsafeCallId(id) ||
+    Object.hasOwn(state.evidence, id) ||
+    state.delegations.some((entry) => entry.callId === id)
+  );
+}

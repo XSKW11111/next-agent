@@ -20,6 +20,7 @@ export type AssistantMessage = z.infer<typeof assistantMessageSchema>;
 
 export const modelMessageSchema = z.discriminatedUnion("role", [
   z.object({ role: z.literal("user"), content: z.string() }),
+  z.object({ role: z.literal("runtime"), content: z.string() }),
   z.object({ role: z.literal("system"), content: z.string() }),
   assistantMessageSchema,
   z.object({ role: z.literal("tool"), toolCallId: z.string().min(1), content: z.string() }),
@@ -34,6 +35,7 @@ export type ModelTool = {
 };
 
 export type ModelRequest = {
+  readonly turnStart?: number;
   readonly messages: readonly ModelMessage[];
   readonly tools: readonly ModelTool[];
   readonly signal?: AbortSignal;
@@ -70,7 +72,4 @@ export type Admission = {
 export type Operation = {
   readonly operationId: string;
   readonly call: ModelToolCall;
-} & (
-  | { readonly status: "pending" | "started" }
-  | { readonly status: "done"; readonly result: string }
-);
+} & ({ readonly status: "pending" | "started" } | { readonly status: "done"; readonly result: string });

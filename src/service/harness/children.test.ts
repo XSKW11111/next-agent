@@ -8,6 +8,7 @@ import { closeSession } from "./child-directory";
 import { runStep, type Runtime } from "./driver";
 import { documents } from "./documents";
 import { recordedReview, comparePrompt, replacePrompt, summaryPrompt, verifyPrompt } from "./recorded-review";
+import { applyPlan } from "./plan";
 import { runSchema } from "./state";
 
 const schema = "child_" + crypto.randomUUID().replaceAll("-", "");
@@ -29,6 +30,7 @@ async function start() {
       stages: [
         {
           id: "review",
+          document: "B",
           description: "Review B",
           criteria: ["citation"],
           dependsOn: [],
@@ -157,7 +159,7 @@ describe.skipIf(!connectionString)("session family", () => {
         children.intercept(db, lease, state, {
           operationId: crypto.randomUUID(),
           status: "pending",
-          call: { id: "next", name, arguments: JSON.stringify(args) },
+          call: { id: crypto.randomUUID(), name, arguments: JSON.stringify(args) },
         }),
       );
     expect(
@@ -199,13 +201,81 @@ describe.skipIf(!connectionString)("session family", () => {
         call: {
           id: "over",
           name: "run_agent",
-          arguments: JSON.stringify({ stageId: "review", task: "read another", document: "A" }),
+          arguments: JSON.stringify({ stageId: "review", task: "read another", document: "B" }),
         },
       }),
     );
     expect(denied?.text).toContain("error");
     expect((await pool.query("select from agent_sessions where root_id=$1", [sessionId])).rowCount).toBe(2);
     expect((await pool.query("select from agent_requests where root_id=$1", [sessionId])).rowCount).toBe(1);
+    await closeSession(pool, owner, sessionId);
+  });
+  it("rejects wrong-document work, unsafe identifiers and call reuse while the original receipt is outstanding", async () => {
+    const { sessionId, lease, state, childId } = await start();
+    const attempt = (id: string, name: string, args: unknown) =>
+      transaction(pool, (db) =>
+        children.intercept(db, lease, state, {
+          operationId: crypto.randomUUID(),
+          status: "pending",
+          call: { id, name, arguments: JSON.stringify(args) },
+        }),
+      );
+    const scoped = { task: "review B", document: "B", stageId: "review" };
+    expect((await attempt("mismatch", "run_agent", { ...scoped, document: "C" }))?.text).toContain("error");
+    expect((await attempt("delegate", "read_document", { document: "C" }))?.text).toContain("error");
+    expect((await attempt("delegate", "run_agent", scoped))?.text).toContain("error");
+    for (const id of ["__proto__", "prototype", "constructor", "toString"]) {
+      expect((await attempt(id, "run_agent", scoped))?.text).toContain("error");
+    }
+    const replacement = {
+      id: "review",
+      document: "C",
+      description: "Review C",
+      criteria: ["citation"],
+      dependsOn: [],
+    };
+    expect(
+      applyPlan(state, { action: "revise", revision: 1, goal: "compare", stages: [replacement] }),
+    ).toHaveProperty("accepted");
+    expect(
+      (await attempt("other", "send_message", { childId, stageId: "review", message: "Check C" }))?.text,
+    ).toContain("error");
+    expect((await pool.query("select from agent_requests where root_id=$1", [sessionId])).rowCount).toBe(1);
+    await closeSession(pool, owner, sessionId);
+  });
+  it("binds evidence to the assignment when the same goal and stage ID are reused", async () => {
+    const { sessionId, lease, state, requestId } = await start();
+    const child = await claim(pool);
+    if (!child) throw Error("no reviewer");
+    await transition(pool, child, async (db, current) => {
+      current.cursor_seq = current.input_seq;
+      return children.finish(db, current, runSchema.parse({ evidence: { proof: ["B#1"] } }), {
+        kind: "finish",
+        text: "B evidence",
+      });
+    });
+    const delivery = { kind: "child.result", requestId, goalVersion: 1 };
+    const consume = () => transaction(pool, (db) => children.consume(db, lease, state, delivery));
+    expect((await consume())?.role).toBe("runtime");
+    expect(state.evidence.delegate).toEqual(["B#1"]);
+    state.evidence.delegate = ["A#1"];
+    expect(await consume()).toBeUndefined();
+    expect(state.evidence.delegate).toEqual(["A#1"]);
+    const replacement = {
+      id: "review",
+      document: "C",
+      description: "Review C",
+      criteria: ["citation"],
+      dependsOn: [],
+    };
+    expect(
+      applyPlan(state, { action: "revise", revision: 1, goal: "compare", stages: [replacement] }),
+    ).toHaveProperty("accepted");
+    expect(state.evidence).toEqual({});
+    expect(await consume()).toBeUndefined();
+    expect(
+      applyPlan(state, { action: "complete", revision: 2, stageId: "review", evidence: ["delegate"] }),
+    ).toHaveProperty("error");
     await closeSession(pool, owner, sessionId);
   });
   it("revises a delegated comparison in flight, recovers a delivered result and restores the expired reviewer", async () => {

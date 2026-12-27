@@ -21,6 +21,7 @@ function answer(content: string): ModelDecision {
 function stage(document: string) {
   return {
     id: document,
+    document,
     description: "Review " + document,
     criteria: ["Cite days, price and reviewer count"],
     dependsOn: [],
@@ -35,26 +36,33 @@ function receipt(messages: ModelRequest["messages"], id: string) {
 
 // A deterministic model fixture for the documented prompts. Requests and
 // receipts still pass through the production scheduler, worker and DB.
-export function recordedReview({ messages }: ModelRequest): ModelDecision | undefined {
+export function recordedReview({ messages: all, turnStart = 1 }: ModelRequest): ModelDecision | undefined {
+  const messages = all.slice(turnStart);
   const users = messages.filter((message) => message.role === "user");
   const latest = users.at(-1)?.content;
   const tools = messages.filter((message) => message.role === "tool");
-  const system = messages[0]?.content ?? "";
+  const system = all[0]?.content ?? "";
   const child = system.match(/independent reviewer of ([ABC]) only/);
   if (child) {
     const doc = documentId.parse(child[1]);
     if (!tools.length) return action("check-" + doc, "read_document", { document: doc });
     return answer(readDocument(doc).text);
   }
-  if (latest === summaryPrompt && users.some((input) => input.content === comparePrompt)) {
+  const priorMessages = all.slice(0, turnStart);
+  if (
+    latest === summaryPrompt &&
+    priorMessages.some((input) => input.role === "user" && input.content === comparePrompt)
+  ) {
     return answer(
-      [...messages].reverse().find((message) => message.role === "assistant" && !message.toolCalls.length)
-        ?.content ?? "No prior comparison.",
+      [...priorMessages]
+        .reverse()
+        .find((message) => message.role === "assistant" && !message.toolCalls.length)?.content ??
+        "No prior comparison.",
     );
   }
   const followUp = users.some((input) => input.content === verifyPrompt);
   if (followUp) {
-    const prior = receipt(messages, "assign-C");
+    const prior = receipt(priorMessages, "assign-C");
     if (!prior) return answer("No C reviewer is available.");
     if (!tools.some((tool) => tool.toolCallId === "follow-plan"))
       return action("follow-plan", "update_plan", {
@@ -115,7 +123,11 @@ function resolve(
   const accepted = receipt(messages, id);
   if (!accepted) throw Error("No delegation receipt");
   const event = messages.find(
-    (message) => message.role === "user" && message.content.includes(accepted.requestId),
+    (message) =>
+      message.role === "runtime" &&
+      z
+        .object({ kind: z.literal("child.result"), requestId: z.literal(accepted.requestId) })
+        .safeParse(parseArguments(message.content)).success,
   );
   if (!event) return action("wait-" + id, "wait_agent", { requestId: accepted.requestId });
   const result = z.object({ summary: z.string(), outcome: z.string() }).parse(parseArguments(event.content));
