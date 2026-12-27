@@ -3,7 +3,7 @@ import type { PoolClient } from "pg";
 import { tokenCount, defaultContextHardTokens } from "../agent/context-summary";
 import type { ModelMessage, ModelRequest, ModelTool } from "./contracts";
 import type { Runtime } from "./extension";
-import { planTool, readyStages } from "./plan";
+import { citedRecords, planTool, readyStages } from "./plan";
 import { runSchema, type RunState } from "./state";
 import type { Lease } from "./store";
 
@@ -30,8 +30,10 @@ export async function drainInputs(db: PoolClient, lease: Lease, state: RunState,
           if (grant.active && evidenceRefs?.length)
             state.previousTurnReviews.push({ document: grant.document, status: "completed", evidenceRefs });
         }
-        // A failed answer cannot undo an effect. Keep verified receipts in
-        // history without restoring tool calls, grants or provisional findings.
+      } else if (previous.delegations.length) {
+        state.previousCitations = [...citedRecords(previous)];
+      }
+      if (previous.failed || previous.delegations.length) {
         const retained = previous.history
           .slice(previous.turnStart)
           .filter(

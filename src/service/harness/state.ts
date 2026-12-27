@@ -5,6 +5,7 @@ const key = z.string().regex(/^[\w.-]{1,96}$/);
 export const assignment = z.strictObject({
   id: key,
   document: key.optional(),
+  freshReviewer: z.boolean().optional(),
   description: z.string().trim().min(1),
   dependsOn: z.array(key),
   criteria: z.array(z.string().trim().min(1)).min(1),
@@ -52,6 +53,7 @@ const decision = z.object({
 
 export const runSchema = z.object({
   failed: z.boolean().default(false),
+  previousCitations: z.array(z.string()).optional(),
   previousTurnFailed: z.boolean().default(false),
   previousTurnReviews: z
     .array(

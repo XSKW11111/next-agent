@@ -26,7 +26,7 @@ const action = z.discriminatedUnion("action", [create, revise, resolve, partial]
 export function planTool(state: RunState): ModelTool {
   const plan = state.plan;
   const guidance =
-    "For delegation set the stage document to the authorized document ID. One action per decision. ";
+    "Use only stage IDs in dependsOn, never tool call IDs. Use call IDs in evidence. One action per decision. ";
   if (!plan) {
     return {
       name: "update_plan",
@@ -76,6 +76,14 @@ function validStages(stages: z.infer<typeof proposal>["stages"]) {
   return true;
 }
 
+export function citedRecords(state: RunState) {
+  return new Set(
+    state.plan?.stages.flatMap(
+      (stage) => stage.citations ?? stage.evidence.flatMap((id) => state.evidence[id] ?? []),
+    ),
+  );
+}
+
 export function readyStages(state: RunState) {
   const plan = state.plan;
   if (!plan || plan.goalVersion !== state.goalVersion) return [];
@@ -107,6 +115,7 @@ function sameAssignment(stage: z.infer<typeof assignment>, candidate: z.infer<ty
   return (
     candidate.id === stage.id &&
     candidate.document === stage.document &&
+    !!candidate.freshReviewer === !!stage.freshReviewer &&
     candidate.description === stage.description &&
     JSON.stringify(stage.criteria) === JSON.stringify(candidate.criteria) &&
     JSON.stringify(stage.dependsOn) === JSON.stringify(candidate.dependsOn)

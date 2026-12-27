@@ -4,6 +4,7 @@ import { z } from "zod";
 import { beforeAll, afterAll, describe, expect, it } from "vitest";
 import { admit, replay, createSession, claim, transition, transaction } from "./store";
 import { children } from "./children";
+import type { ModelRequest } from "./contracts";
 import { drainInputs } from "./context";
 import { closeSession } from "./child-directory";
 import { runStep, type Runtime } from "./driver";
@@ -92,10 +93,8 @@ describe.skipIf(!connectionString)("session family", () => {
     const first = state.plan?.stages[0];
     if (!first || !state.plan) throw Error("missing review stage");
     state.plan.stages.push({ ...first, id: "dependent", document: "A", dependsOn: [first.id] });
-    const offered = async () => {
-      const scope = await transaction(pool, (db) => children.prepare(db, lease, state));
-      return scope.tools.find((entry) => entry.name === "run_agent")?.parameters;
-    };
+    const scope = () => transaction(pool, (db) => children.prepare(db, lease, state));
+    const offered = async () => (await scope()).tools.find((entry) => entry.name === "run_agent")?.parameters;
     const read = (document: string) =>
       transaction(pool, (db) =>
         children.intercept(db, lease, state, {
@@ -109,9 +108,90 @@ describe.skipIf(!connectionString)("session family", () => {
     expect(await offered()).toBeUndefined();
     state.delegations = [];
     expect(await offered()).toMatchObject({ properties: { stageId: { enum: ["review"] } } });
+    expect((await scope()).tools.find((entry) => entry.name === "read_document")?.parameters).toMatchObject({
+      properties: { document: { enum: ["B"] } },
+    });
     first.status = "completed";
     expect(await offered()).toMatchObject({ properties: { stageId: { enum: ["dependent"] } } });
+    state.goalVersion++;
+    expect((await scope()).tools.map((entry) => entry.name)).not.toContain("read_document");
     await closeSession(pool, owner, sessionId);
+  });
+  it("defaults a repeat review to the original reviewer but allows an independent new one", async ({ onTestFinished }) => {
+    const { sessionId, lease, childId } = await start();
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    const child = await claim(pool);
+    if (!child) throw Error("no reviewer");
+    await transition(pool, child, async (db, current) => {
+      current.cursor_seq = current.input_seq;
+      return children.finish(db, current, runSchema.parse({ evidence: { proof: ["B#1"] } }), {
+        kind: "finish",
+        text: "Birch citation",
+      });
+    });
+    await transition(pool, lease, async (db, current) => {
+      current.cursor_seq = current.input_seq;
+      return { kind: "finish", text: "Reviewed" };
+    });
+    await admit(pool, owner, { sessionId, lane: "next-turn", requestId: crypto.randomUUID(), text: "check" });
+    const next = await claim(pool);
+    if (!next) throw Error("no follow-up");
+    const state = runSchema.parse({});
+    const stage = { id: "check", document: "B", description: "Check B", criteria: ["citation"], dependsOn: [] };
+    expect(applyPlan(state, { action: "create", goal: "check", stages: [stage] })).toHaveProperty("accepted");
+    const attempt = () => transaction(pool, async (db) => {
+      const scope = await children.prepare(db, next, state);
+      const receipt = await children.intercept(db, next, state, {
+        operationId: crypto.randomUUID(),
+        status: "pending",
+        call: {
+          id: crypto.randomUUID(),
+          name: "run_agent",
+          arguments: JSON.stringify({ stageId: "check", task: "Read B", document: "B" }),
+        },
+      });
+      return { names: scope.tools.map((entry) => entry.name), result: receipt?.text };
+    });
+    const followUp = await attempt();
+    expect(followUp.names).toContain("send_message");
+    expect(followUp.names).not.toContain("run_agent");
+    expect(followUp.result).toContain("send_message");
+    expect(state.delegations).toEqual([]);
+    expect(applyPlan(state, {
+      action: "revise", revision: 1, goal: "check", stages: [{ ...stage, freshReviewer: true }],
+    })).toHaveProperty("accepted");
+    const fresh = await attempt();
+    expect(fresh.names).toContain("run_agent");
+    const accepted = z.object({ accepted: z.literal(true), childId: z.uuid() }).parse(JSON.parse(fresh.result ?? "{}"));
+    expect(accepted.childId).not.toBe(childId);
+  });
+  it("can request a second independent comparison in the same session", async ({ onTestFinished }) => {
+    const sessionId = crypto.randomUUID();
+    await createSession(pool, sessionId, owner);
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    const runtime: Runtime = {
+      ...documents,
+      extension: children,
+      async decide(request) {
+        const decision = recordedReview(request);
+        if (!decision) throw Error("Unexpected request");
+        return decision;
+      },
+    };
+    for (let i = 0; i < 2; i++)
+      await admit(pool, owner, { sessionId, lane: "next-turn", requestId: crypto.randomUUID(), text: comparePrompt });
+    for (let i = 0; i < 75; i++) if (!(await runStep(pool, runtime))) break;
+    const reviews = await pool.query(
+      "select count(distinct child_id)::int as reviewers from agent_requests where root_id=$1 and outcome='completed'",
+      [sessionId],
+    );
+    expect(reviews.rows).toEqual([{ reviewers: 2 }]);
+    const outcome = await replay(pool, owner, sessionId, 0);
+    expect(outcome?.events.filter((event) => event.kind === "completed")).toHaveLength(2);
   });
   it("cancels old child work at goal admission, fences its lease and rejects cross-session closure", async () => {
     const { sessionId, lease } = await start();
@@ -379,12 +459,14 @@ describe.skipIf(!connectionString)("session family", () => {
     if ("error" in first) throw Error("admission rejected");
     let steered = false;
     const requests: string[] = [];
+    const parentRequests: ModelRequest[] = [];
     const runtime: Runtime = {
       ...documents,
       extension: children,
       async decide(request) {
         const system = request.messages[0]?.content ?? "";
         requests.push(system);
+        if (!system.includes("independent reviewer of")) parentRequests.push(request);
         if (!steered && system.includes("independent reviewer of B")) {
           steered = true;
           await admit(pool, owner, {
@@ -443,6 +525,16 @@ describe.skipIf(!connectionString)("session family", () => {
         [first.turnId],
       );
       expect(retained.rows).toEqual([{ citations: ["A#1"], eligible: false }]);
+      const summary = parentRequests.find((entry) => entry.messages.at(-1)?.content === summaryPrompt);
+      const comparison = parentRequests.at(-2);
+      for (const request of [comparison, summary]) {
+        const facts = request?.messages[0]?.content;
+        expect(facts).toContain("A §1. Pilot Atlas delivered in 12 days, cost $420 and required two reviewers.");
+        expect(facts).toContain("C §1. Pilot Cedar delivered in 9 days, cost $510 and required one reviewer.");
+        expect(facts).not.toContain("Pilot Birch");
+      }
+      expect(summary?.messages[0]?.content).toContain('"eligibleEvidence":{}');
+      expect(summary?.messages.slice(1).map((entry) => entry.role)).toEqual(["user", "user", "assistant", "user"]);
       expect(answers.rows).toHaveLength(2);
       expect(answers.rows[0]?.text).toContain("A §1");
       expect(answers.rows[0]?.text).toContain("C §1");
@@ -465,6 +557,10 @@ describe.skipIf(!connectionString)("session family", () => {
         text: verifyPrompt,
       });
       await drain();
+      const returning = parentRequests.find((entry) => entry.messages.at(-1)?.role === "tool" &&
+        entry.messages.some((message) => message.role === "tool" && message.toolCallId === "follow-plan"));
+      expect(returning?.tools.map((tool) => tool.name)).toContain("send_message");
+      expect(returning?.tools.map((tool) => tool.name)).not.toContain("run_agent");
       expect(
         requests.some((prompt) => prompt.includes("independent reviewer of C") && prompt.includes("C §1")),
       ).toBe(true);

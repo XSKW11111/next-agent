@@ -4,7 +4,7 @@ import { deliver, enqueue, lockFamily, publish, transaction, type Lease } from "
 import { reserveChild } from "./budget";
 import { documentId } from "./documents";
 import type { Operation } from "./contracts";
-import { reservedCall, type RunState } from "./state";
+import { reservedCall, type Plan, type RunState } from "./state";
 import { readyStages } from "./plan";
 
 const request = z.object({
@@ -22,12 +22,16 @@ const entry = z.object({
   childId: z.uuid(),
   purpose: z.string(),
   document: documentId,
+  priorReview: z.boolean(),
   phase: z.enum(["active", "idle", "expired"]),
 });
 
 export async function directory(db: PoolClient, lease: Lease) {
   const rows = await db.query(
     `select c.child_id as "childId", c.purpose,c.document,
+ exists(select from agent_requests r join agent_turns t on t.id=r.parent_turn and t.goal_version=r.goal_version
+   where r.child_id=c.child_id and r.parent_turn<>$2 and r.outcome='completed'
+   and jsonb_array_length(r.evidence)>0) as "priorReview",
  case when c.idle_since is null then 'active' when c.expires_at<=clock_timestamp() then 'expired' else 'idle' end as phase
  from agent_children c join agent_sessions s on s.id=c.child_id
  where c.root_id=$1 and not s.closed and not exists(
@@ -36,6 +40,13 @@ export async function directory(db: PoolClient, lease: Lease) {
     [lease.root_id, lease.id, lease.goal_version],
   );
   return z.array(entry).parse(rows.rows);
+}
+
+export function needsNewReviewer(
+  stage: Plan["stages"][number],
+  agents: Awaited<ReturnType<typeof directory>>,
+) {
+  return stage.freshReviewer || !agents.some((agent) => agent.priorReview && agent.document === stage.document);
 }
 
 export async function assignmentFor(db: PoolClient, lease: Lease) {
@@ -86,6 +97,7 @@ export async function reserve(
   )
     return undefined;
   if ("document" in input) {
+    if (!needsNewReviewer(stage, await directory(db, lease))) return undefined;
     const grants = state.delegations.filter((grant) => grant.active && grant.stageId === stage.id);
     if (grants.length) {
       const assigned = await db.query(

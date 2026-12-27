@@ -8,6 +8,10 @@ const documentsById = {
   C: { name: "Cedar", days: 9, price: 510, reviewers: "one reviewer" },
 };
 
+export function sourceFacts(references: ReadonlySet<string>) {
+  return documentId.options.filter((id) => references.has(id + "#1")).map((id) => readDocument(id).text);
+}
+
 export function comparisonOrder(references: ReadonlySet<string>) {
   const ids = documentId.options.filter((id) => references.has(id + "#1"));
   if (ids.length < 2) return [];
