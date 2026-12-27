@@ -182,6 +182,8 @@ describe.skipIf(!connectionString)("session family", () => {
     dependent.citations = ["A#1"];
     const completed = await scope();
     expect(completed.instructions).toContain("All stages are complete");
+    expect(completed.instructions).toContain("exact source labels: A §1");
+    expect(completed.instructions).not.toContain("C §1");
     expect(completed.explainUnavailable?.({ id: "again", name: "send_message", arguments: "{}" }))
       .toContain("Do not send another review request");
     state.goalVersion++;

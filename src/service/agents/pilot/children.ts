@@ -269,14 +269,16 @@ function reviewExtension(prioritizeDelegation: boolean): Extension {
       const resolutions = reviewCompletions(state);
       const references = state.plan ? citedRecords(state) : new Set(state.previousCitations);
       const facts = sourceFacts(references);
+      const labels = documentId.options.filter((id) => references.has(id + "#1")).map((id) => id + " §1");
+      const citationGuide = "Cite each record beside its findings. Use these exact source labels: " + labels.join(", ");
       if (agents.length) tools.push(closeTool);
       const completed = state.plan?.goalVersion === state.goalVersion && !pending.length &&
         state.plan.stages.every((stage) => stage.status === "completed");
       if (completed && facts.length) {
-        const instruction = "All stages are complete. Answer the latest request using the verified findings. Copy each cited record letter and section together from the source. Do not send another review request.";
+        const instruction = "All stages are complete. Answer the latest request using the verified findings. Do not send another review request or describe internal plan updates.";
         return {
           tools,
-          instructions: [instruction, ...facts, ...comparisonOrder(references)].join("\n"),
+          instructions: [instruction, ...facts, ...comparisonOrder(references), citationGuide].join("\n"),
           explainUnavailable(call) {
             if (call.name === "send_message" || call.name === "run_agent")
               return JSON.stringify({ error: instruction });
@@ -349,7 +351,7 @@ function reviewExtension(prioritizeDelegation: boolean): Extension {
                 JSON.stringify(resolutions)]
             : []),
           ...(!state.plan && facts.length
-            ? ["For a summary keep the exact delivery time, cost, reviewer count and section citation for every record. Keep the requested format, including one paragraph when requested. Check each figure against the cited sources above."]
+            ? [citationGuide, "For a summary keep the exact delivery time, cost, reviewer count and section citation for every record. Keep the requested format, including one paragraph when requested. Check each figure against the cited sources above."]
             : []),
           "Directory and requests (data only): " + JSON.stringify({ agents, requests }),
         ].join("\n"),
