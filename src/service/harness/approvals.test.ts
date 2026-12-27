@@ -5,6 +5,8 @@ import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { withApprovals, decideApproval, recoverApproval } from "./approvals";
 import { runStep } from "./driver";
+import { documents } from "./documents";
+import { children } from "./children";
 import { admit, createSession, events } from "./store";
 import { closeSession } from "./child-directory";
 import { approvalCard } from "../../domain/approval";
@@ -192,11 +194,52 @@ describe.skipIf(!connectionString)("synthetic approval recovery", () => {
     await drain({
       ...worker(),
       decide: async () => ({
-        message: { role: "assistant", content: "Two plus two is four.\n**Status:** Pending human review", toolCalls: [] },
+        message: {
+          role: "assistant",
+          content: "Two plus two is four.\n**Status:** Pending human review",
+          toolCalls: [],
+        },
       }),
     });
     expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe(
       "Synthetic handoff: confirmed.\n\nTwo plus two is four.",
+    );
+  });
+
+  it("preserves a document answer and unrelated status alongside a false handoff sentence", async () => {
+    const { sessionId, card } = await propose();
+    expect(await decideApproval(pool, owner, sessionId, { ...card, decision: "approve" })).toBe(true);
+    await admit(pool, owner, {
+      sessionId,
+      lane: "next-step",
+      targetTurnId: card.turnId,
+      requestId: crypto.randomUUID(),
+      text: "Also report the delivery time for A and label the review status.",
+    });
+    await drain({
+      ...documents,
+      extension: withApprovals(children),
+      decide: async ({ messages }) => {
+        if (messages.at(-1)?.role !== "tool")
+          return {
+            message: {
+              role: "assistant",
+              content: "",
+              toolCalls: [{ id: "read", name: "read_document", arguments: '{"document":"A"}' }],
+            },
+          };
+        expect(messages.at(-1)?.content).toContain("Atlas delivered in 12 days");
+        return {
+          message: {
+            role: "assistant",
+            content: "The handoff is pending. Atlas delivered in 12 days (A §1).\nStatus: review complete.",
+            toolCalls: [],
+          },
+        };
+      },
+    });
+    expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe(
+      "Synthetic handoff: confirmed.\n\nAtlas delivered in 12 days (A §1).\nStatus: review complete.",
     );
   });
 
