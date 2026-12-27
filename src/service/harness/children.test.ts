@@ -724,6 +724,8 @@ describe.skipIf(!connectionString)("session family", () => {
         expect(facts).not.toContain("Pilot Birch");
       }
       expect(summary?.messages[0]?.content).toContain('"eligibleEvidence":{}');
+      expect(summary?.messages[0]?.content).toContain("one paragraph");
+      expect(summary?.messages[0]?.content).toContain("reviewer count and section citation for every record");
       expect(summary?.messages.slice(1).map((entry) => entry.role)).toEqual([
         "user", "user", "runtime", "assistant", "user",
       ]);

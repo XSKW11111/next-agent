@@ -19,7 +19,7 @@ export type Extension = {
   ): Promise<{
     tools: readonly ModelTool[];
     instructions: string;
-    refusals?: ReadonlyMap<string, string>;
+    explainUnavailable?(call: ModelToolCall): string | undefined;
   }>;
   intercept(db: PoolClient, lease: Lease, state: RunState, operation: Operation): Promise<Observation | undefined>;
   consume(db: PoolClient, lease: Lease, state: RunState, payload: unknown): Promise<ModelMessage | undefined>;

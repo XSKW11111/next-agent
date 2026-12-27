@@ -225,7 +225,7 @@ export function applyPlan(state: RunState, raw: unknown) {
     };
   if (input.action === "create" || input.action === "revise") {
     if (input.stages.length === 1 && input.stages[0]?.dependsOn.length)
-      return reject("A single stage has no other stages to depend on. Set dependsOn to [].");
+      return reject("Plan rejected. Retry update_plan with dependsOn set to [] for a single stage. Prior call IDs are not dependencies. Omit freshReviewer when reusing a reviewer.");
     if (!validStages(input.stages)) return reject("duplicate, unknown or cyclic dependency");
     const ambiguity = retainAssignments(state, input.stages);
     if (ambiguity) return reject(ambiguity);

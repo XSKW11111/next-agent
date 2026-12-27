@@ -6,6 +6,7 @@ import { reserveChild } from "./budget";
 import { transaction, admit, createSession, events, claim } from "./store";
 import { runStep } from "./driver";
 import { runSchema } from "./state";
+import { applyPlan } from "./plan";
 import type { Runtime } from "./extension";
 import type { ModelToolCall, ModelRequest } from "./contracts";
 import { duplicatePlan, interruptedSearch } from "./baseline";
@@ -138,6 +139,93 @@ describe.skipIf(!connectionString)("step recovery", () => {
     expect(requests[4]?.messages.at(-1)).toMatchObject({ role: "tool", toolCallId: "hidden" });
     expect(JSON.parse(requests[4]?.messages.at(-1)?.content ?? "{}")).toMatchObject({
       readyActions: [{ name: "run_agent", arguments: { stageId: "next", document: "A", task: "Review A" } }],
+    });
+  });
+
+  it("offers a valid plan for a returning reviewer without sending an unplanned message", async ({ onTestFinished }) => {
+    const { sessionId } = await start(comparePrompt);
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    const review = { ...documents, extension: withApprovals(children) };
+    await drain({ ...review, async decide(request) {
+      const decision = recordedReview(request);
+      if (!decision) throw Error("Unexpected review");
+      return decision;
+    } });
+    const reviewer = await pool.query(
+      "update agent_children set expires_at=clock_timestamp() where root_id=$1 returning child_id", [sessionId],
+    );
+    const childId = z.uuid().parse(reviewer.rows[0]?.child_id);
+    await admit(pool, owner, {
+      sessionId, lane: "next-turn", requestId: crypto.randomUUID(), text: "Have the same reviewer check the source",
+    });
+    const requests: ModelRequest[] = [];
+    const decisions = [
+      reply("", [{ id: "invalid", name: "update_plan", arguments: JSON.stringify({
+        action: "create", goal: "Verify B",
+        stages: [{ id: "B", document: "B", assignee: "reviewer", description: "Check B",
+          dependsOn: ["assign-B"], freshReviewer: true, criteria: ["source"] }],
+      }) }]),
+      reply("", [{ id: "early", name: "send_message", arguments: JSON.stringify({ childId }) }]),
+      reply("Stop here"),
+    ];
+    await drain({ ...review, async decide(request) {
+      const decision = decisions[requests.length];
+      requests.push(request);
+      if (!decision) throw Error("Unexpected follow-up");
+      return decision;
+    } });
+    expect(requests[0]?.messages[0]?.content).toContain('"phase":"expired"');
+    expect(requests[0]?.messages[0]?.content).not.toContain("fresh stage");
+    expect(requests[1]?.messages.at(-1)?.content).toContain("Retry update_plan");
+    expect(requests[2]?.tools.map((tool) => tool.name)).not.toContain("send_message");
+    const result = JSON.parse(requests[2]?.messages.at(-1)?.content ?? "{}");
+    expect(result).toMatchObject({ error: expect.stringContaining("update_plan"), expectedArguments: {
+      action: "create", stages: [{ id: "B", document: "B", assignee: "reviewer", dependsOn: [] }],
+    } });
+    expect(result.expectedArguments.stages[0]).not.toHaveProperty("freshReviewer");
+    expect(requests[0]?.messages[0]?.content).toContain(JSON.stringify(result.expectedArguments));
+    expect(applyPlan(runSchema.parse({}), result.expectedArguments)).toHaveProperty("accepted", true);
+    expect((await pool.query("select from agent_requests where root_id=$1", [sessionId])).rowCount).toBe(1);
+  });
+
+  it("prioritizes a hidden read's actual prerequisite over another independent reviewer", async ({ onTestFinished }) => {
+    const { sessionId } = await start("Read B after a reviewer checks A, independently review C");
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    const parent: ModelRequest[] = [];
+    const call = (id: string, name: string, args: unknown) => reply("", [{ id, name, arguments: JSON.stringify(args) }]);
+    const stage = (document: string, assignee: string, dependsOn: string[]) => ({
+      id: document, document, assignee, dependsOn, description: "Review " + document, criteria: ["cost"],
+    });
+    const agent: Runtime = {
+      ...documents, extension: withApprovals(children),
+      async decide(request) {
+        if (request.messages[0]?.content.includes("independent reviewer of"))
+          return request.messages.at(-1)?.role === "tool" ? reply("Reviewed") : call("read", "read_document", { document: "A" });
+        parent.push(request);
+        if (parent.length === 1) return call("plan", "update_plan", {
+          action: "create", goal: "Review", stages: [stage("A", "reviewer", []), stage("B", "parent", ["A"]), stage("C", "reviewer", [])],
+        });
+        if (parent.length === 2) return call("proof", "run_agent", { stageId: "A", document: "A", task: "Check A" });
+        if (request.messages.at(-1)?.role === "runtime") return call("blocked", "read_document", { document: "B" });
+        if (request.messages.at(-1)?.content.includes("requestId")) {
+          const receipt = z.object({ requestId: z.uuid() }).parse(JSON.parse(request.messages.at(-1)?.content ?? "{}"));
+          return call("wait", "wait_agent", receipt);
+        }
+        return reply("Stop here");
+      },
+    };
+    for (let step = 0; step < 35; step++) {
+      await runStep(pool, agent);
+      const last = parent.at(-1)?.messages.at(-1);
+      if (last?.role === "tool" && last.toolCallId === "blocked") break;
+    }
+    expect(parent.at(-1)?.tools.map((tool) => tool.name)).not.toContain("read_document");
+    expect(JSON.parse(parent.at(-1)?.messages.at(-1)?.content ?? "{}")).toMatchObject({
+      blockedBy: ["A"], expectedArguments: { action: "complete", revision: 1, stageId: "A", evidence: ["proof"] },
     });
   });
 
