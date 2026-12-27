@@ -55,3 +55,24 @@ it("restores legacy review checkpoints only through the pilot schema", () => {
   const plan = { ...checkpoint.plan, stages: [{ ...assignment, assignee: "unknown" }] };
   expect(schema.safeParse({ ...checkpoint, plan }).success).toBe(false);
 });
+
+it("keeps calls and results without speculative prose when synthesizing a completed review", () => {
+  const call = { id: "read", name: "read_document", arguments: JSON.stringify({ document: "A" }) };
+  const state = runSchema.parse({
+    history: [
+      { role: "user", content: "Read A" },
+      { role: "assistant", content: "A is faster", toolCalls: [call] },
+      { role: "tool", content: "A §1. 12 days.", toolCallId: call.id },
+    ],
+    plan: {
+      goal: "Review A", goalVersion: 1, revision: 2,
+      stages: [{ id: "A", document: "A", description: "Review A", criteria: ["time"],
+        dependsOn: [], status: "completed", evidence: [call.id] }],
+    },
+  });
+  const request = context(state, { instructions: "Use sources", tools: [], history: pilotHistory });
+  expect(request?.messages.slice(1)).toEqual([
+    state.history[0], { role: "assistant", content: "", toolCalls: [call] }, state.history[2],
+  ]);
+  expect(state.history[1]?.content).toBe("A is faster");
+});

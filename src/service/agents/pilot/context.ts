@@ -60,7 +60,18 @@ function reviewReceipts(previous: RunState): ModelMessage[] {
 
 export const pilotHistory: HistoryPolicy = {
   checkpoint: runSchema,
-  visible: currentHistory,
+  visible(state: RunState) {
+    const history = currentHistory(state);
+    if (!state.plan || state.plan.goalVersion !== state.goalVersion ||
+        !state.plan.stages.every((stage) => stage.status === "completed")) return history;
+    // Prose attached to a call may speculate about evidence still in flight.
+    // Keep the exchange intact for synthesis and leave the journal untouched.
+    return history.map((message, index) =>
+      index >= state.turnStart && message.role === "assistant" && message.toolCalls.length
+        ? { ...message, content: "" }
+        : message,
+    );
+  },
   carry(previous: RunState, state: RunState) {
     if (previous.failed) {
       // Only consumed, successful reviews have evidence under an active grant.
