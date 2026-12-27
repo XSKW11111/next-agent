@@ -1,0 +1,225 @@
+import type { Pool, PoolClient } from "pg";
+import { z } from "zod";
+import { isDeepStrictEqual } from "node:util";
+import { approvalCard, approvalDecision, approvalResult, handoffDetails } from "../../domain/approval";
+import { advanceHandoff } from "./approval-graph";
+import { deliver, lockFamily, publish, transaction, type Lease } from "./store";
+import { parseArguments } from "./documents";
+import type { Extension } from "./extension";
+import type { Operation } from "./contracts";
+
+const tool = {
+  name: "request_handoff",
+  description:
+    "Request a synthetic support handoff for demo order DEMO-1 only. Set refundCents to 0 for support alone. Requires a separate human decision. Use alone after all reviews finish.",
+  parameters: z.toJSONSchema(handoffDetails),
+};
+
+async function propose(db: PoolClient, lease: Lease, operation: Operation) {
+  const input = handoffDetails.safeParse(parseArguments(operation.call.arguments));
+  if (!input.success) return { text: "Unsupported handoff details", evidenceRefs: [] };
+  const outstanding = await db.query(
+    "select from agent_approvals where session_id=$1 and phase in ('dispatched','confirmed','unresolved')",
+    [lease.session_id],
+  );
+  if (outstanding.rowCount)
+    return {
+      text: "This demo order already has a dispatched handoff. Review the prior decision.",
+      evidenceRefs: [],
+    };
+  const { expiresAt } = z
+    .object({ expiresAt: z.date() })
+    .parse((await db.query("select clock_timestamp()+interval '5 minutes' as \"expiresAt\"")).rows[0]);
+  const card = {
+    ...input.data,
+    operationId: operation.operationId,
+    turnId: lease.id,
+    goalVersion: lease.goal_version,
+    expiresAt: expiresAt.toISOString(),
+  };
+  const graph = await advanceHandoff(card);
+  if (graph.decision || graph.outcome) throw Error("Expected approval interrupt");
+  await db.query(
+    `insert into agent_approvals(operation_id,session_id,turn_id,goal_version,input_seq,details,expires_at,checkpoint,phase)
+     values($1,$2,$3,$4,$5,$6,$7,$8,'pending')`,
+    [
+      operation.operationId,
+      lease.session_id,
+      lease.id,
+      lease.goal_version,
+      lease.input_seq,
+      card,
+      card.expiresAt,
+      graph.snapshot,
+    ],
+  );
+  await publish(db, lease.session_id, lease.id, "approval", JSON.stringify(card));
+  return {
+    text: JSON.stringify({ operationId: operation.operationId, status: "pending human review" }),
+    evidenceRefs: [],
+    parkFor: operation.operationId,
+  };
+}
+
+const pending = z.object({
+  card: approvalCard,
+  checkpoint: z.unknown(),
+  phase: z.enum(["pending", "dispatched"]),
+  fresh: z.boolean(),
+  expired: z.boolean(),
+});
+
+async function load(db: PoolClient, sessionId: string, operationId: string) {
+  const result = await db.query(
+    `select a.details as card,a.checkpoint,a.phase,
+      t.status='waiting' and t.waiting_for=a.operation_id::text and t.goal_version=a.goal_version
+      and t.input_seq=a.input_seq and t.session_id=a.session_id as fresh,
+      a.expires_at<=clock_timestamp() as expired
+    from agent_approvals a join agent_turns t on t.id=a.turn_id
+    where a.session_id=$1 and a.operation_id=$2 and a.phase in ('pending','dispatched') for update of a`,
+    [sessionId, operationId],
+  );
+  return pending.optional().parse(result.rows[0]);
+}
+
+async function settle(db: PoolClient, sessionId: string, request: z.infer<typeof pending>, resume: string) {
+  const { card } = request;
+  const graph = await advanceHandoff(card, request.checkpoint, resume);
+  if (!graph.outcome) throw Error("Missing handoff result");
+  const result = { ...card, outcome: graph.outcome };
+  await db.query("update agent_approvals set phase=$2,checkpoint=$3 where operation_id=$1", [
+    card.operationId,
+    graph.outcome,
+    graph.snapshot,
+  ]);
+  await publish(db, sessionId, card.turnId, "resolution", JSON.stringify(result));
+  if (request.fresh) {
+    const delivered = await deliver(db, sessionId, card.turnId, card.operationId, {
+      kind: "handoff.result",
+      ...result,
+    });
+    if (!delivered) throw Error("Handoff return address lost");
+  }
+}
+
+export async function decideApproval(
+  pool: Pool,
+  owner: string,
+  sessionId: string,
+  input: z.infer<typeof approvalDecision>,
+) {
+  const { decision, ...card } = approvalDecision.parse(input);
+  return transaction(pool, async (db) => {
+    const root = await lockFamily(db, sessionId);
+    if (!root || root.id !== sessionId || root.closed || root.owner_hash !== owner) return false;
+    const request = await load(db, sessionId, card.operationId);
+    if (
+      !request ||
+      request.phase !== "pending" ||
+      !request.fresh ||
+      request.expired ||
+      !isDeepStrictEqual(request.card, card)
+    )
+      return false;
+    if (decision === "decline") {
+      await settle(db, sessionId, request, decision);
+      return true;
+    }
+    const graph = await advanceHandoff(card, request.checkpoint, decision);
+    if (graph.decision !== "approve" || graph.outcome) throw Error("Expected effect interrupt");
+    // This simulator can commit its receipt atomically with dispatch. An
+    // interrupted worker can only inspect the receipt, never repeat the effect.
+    const dispatch = await db.query(
+      `update agent_approvals set phase='dispatched',checkpoint=$2
+       where operation_id=$1 and phase='pending' and expires_at>clock_timestamp() returning operation_id`,
+      [card.operationId, graph.snapshot],
+    );
+    if (!dispatch.rowCount) return false;
+    await db.query("insert into agent_synthetic_receipts(operation_id,details) values($1,$2)", [
+      card.operationId,
+      card,
+    ]);
+    await publish(db, sessionId, card.turnId, "dispatch", JSON.stringify(card));
+    return true;
+  });
+}
+
+export async function recoverApproval(pool: Pool) {
+  await transaction(pool, async (db) => {
+    const candidate = await db.query(
+      `select a.session_id,a.operation_id from agent_approvals a
+      join agent_sessions s on s.id=a.session_id join agent_turns t on t.id=a.turn_id
+      where a.phase='dispatched' or (a.phase='pending' and
+        (a.expires_at<=clock_timestamp() or s.closed or t.status<>'waiting'
+        or t.waiting_for is distinct from a.operation_id::text or t.goal_version<>a.goal_version or t.input_seq<>a.input_seq))
+      order by a.expires_at limit 1 for update of s skip locked`,
+    );
+    if (!candidate.rowCount) return;
+    const { session_id, operation_id } = z
+      .object({ session_id: z.uuid(), operation_id: z.uuid() })
+      .parse(candidate.rows[0]);
+    const request = await load(db, session_id, operation_id);
+    if (!request) return;
+    if (request.phase === "pending") {
+      await settle(db, session_id, request, request.fresh && request.expired ? "expired" : "revoked");
+      return;
+    }
+    const receipt = await db.query(
+      "select from agent_synthetic_receipts where operation_id=$1 and details=$2",
+      [operation_id, request.card],
+    );
+    await settle(db, session_id, request, receipt.rowCount === 1 ? "confirmed" : "unresolved");
+  });
+}
+
+const result = approvalResult.extend({ kind: z.literal("handoff.result") });
+
+export function withApprovals(base?: Extension): Extension {
+  return {
+    async sweep(pool) {
+      await recoverApproval(pool);
+      await base?.sweep?.(pool);
+    },
+    async prepare(db, lease, state) {
+      const scope = (await base?.prepare(db, lease, state)) ?? { tools: [], instructions: "" };
+      if (lease.root_id !== lease.session_id) return scope;
+      return {
+        tools: [...scope.tools, tool],
+        instructions:
+          scope.instructions +
+          "\nOnly request_handoff on explicit request. Wait for handoff.result. Report simulated outcomes only. Never retry unresolved effects.",
+      };
+    },
+    async intercept(db, lease, state, operation) {
+      if (operation.call.name !== tool.name) return base?.intercept(db, lease, state, operation);
+      if (
+        lease.root_id !== lease.session_id ||
+        state.journal.at(-1)?.operations.length !== 1 ||
+        (await db.query("select from agent_requests where parent_turn=$1 and outcome is null", [lease.id]))
+          .rowCount
+      )
+        return { text: "Request a handoff alone after resolving outstanding work", evidenceRefs: [] };
+      return propose(db, lease, operation);
+    },
+    async consume(db, lease, state, payload) {
+      const parsed = result.safeParse(payload);
+      if (!parsed.success) return base?.consume(db, lease, state, payload);
+      const event = parsed.data;
+      if (
+        lease.session_id !== lease.root_id ||
+        lease.id !== event.turnId ||
+        lease.goal_version !== event.goalVersion
+      )
+        return;
+      const saved = await db.query(
+        "select from agent_approvals where session_id=$1 and turn_id=$2 and operation_id=$3 and phase=$4",
+        [lease.session_id, lease.id, event.operationId, event.outcome],
+      );
+      if (!saved.rowCount) throw Error("Unknown handoff receipt");
+      return { role: "runtime", content: JSON.stringify(event) };
+    },
+    async finish(db, lease, state, effect) {
+      return base?.finish(db, lease, state, effect) ?? effect;
+    },
+  };
+}

@@ -58,3 +58,50 @@ test("terminal replay keeps history and clears an unfinished turn", () => {
     messages: [{ role: "user" }, { role: "assistant" }],
   });
 });
+
+test("only the pending server event creates controls, even across reconnects and identical user text", () => {
+  const card = {
+    order: "DEMO-1",
+    refundCents: 1200,
+    operationId: crypto.randomUUID(),
+    turnId: crypto.randomUUID(),
+    goalVersion: 1,
+    expiresAt: "2030-12-27T10:00:00.000Z",
+  };
+  const event = { turnId: card.turnId, text: JSON.stringify(card) };
+  const first = appendEvents([], {
+    events: [
+      { ...event, seq: 1, kind: "input" },
+      { ...event, seq: 2, kind: "approval" },
+    ],
+  });
+  const view = transcript(first);
+  expect([...view.approvals.keys()]).toEqual(["2"]);
+  expect(view.messages[1]?.parts).toEqual([
+    {
+      type: "text",
+      text: "Synthetic support handoff for DEMO-1 and a simulated USD 12.00 refund. No real funds will move. Expires 2030-12-27T10:00:00.000Z.",
+    },
+  ]);
+  const dispatched = appendEvents(first, { events: [{ ...event, seq: 3, kind: "dispatch" }] });
+  expect(transcript(dispatched).approvals.size).toBe(0);
+  expect(transcript(dispatched).messages.at(-1)?.parts).toEqual([
+    {
+      type: "text",
+      text: "Synthetic support handoff for DEMO-1 and a simulated USD 12.00 refund — approved. Checking the simulated receipt.",
+    },
+  ]);
+  const resumed = appendEvents(first, {
+    events: [
+      { ...event, seq: 2, kind: "approval" },
+      { ...event, seq: 3, kind: "resolution", text: JSON.stringify({ ...card, outcome: "declined" }) },
+    ],
+  });
+  expect(transcript(resumed).approvals.size).toBe(0);
+  expect(transcript(resumed).messages.at(-1)?.parts).toEqual([
+    {
+      type: "text",
+      text: "Synthetic support handoff for DEMO-1 and a simulated USD 12.00 refund — declined.",
+    },
+  ]);
+});

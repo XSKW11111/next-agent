@@ -36,7 +36,7 @@ export async function ownsSession(pool: Pool, owner: string, sessionId: string) 
 const publicEvent = z.object({
   turnId: z.uuid(),
   seq: z.int().positive(),
-  kind: z.enum(["input", "progress", "completed", "failed"]),
+  kind: z.enum(["input", "progress", "completed", "failed", "approval", "dispatch", "resolution"]),
   text: z.string(),
 });
 

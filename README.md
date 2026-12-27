@@ -40,3 +40,13 @@ Run `npm run typecheck`, `npm run lint`, `npm test` and `npm run build`. To incl
 ## Start a production build locally
 
 Run `npm start` after building. Keep the worker running in its own terminal.
+
+## Try an approval and restart locally
+
+After applying the agent migrations, start the web app and recorded worker above. Submit this exact request in a new chat.
+
+> Simulate a support handoff for DEMO-1 with a USD 12 refund.
+
+The main agent's `request_handoff` tool pauses the turn. Review the order, amount and expiry in the transcript. Reload the page to restore the same request. Choose **Approve simulation** or **Decline**. The session owner has five minutes to decide. A correction to the active turn, a new goal, closure or expiry invalidates the card. Request changed or expired terms again for a fresh human decision.
+
+The tool only supports DEMO-1 and an optional simulated refund of USD 0.01 to 100.00. Use zero cents for support alone. Each session can dispatch one handoff for the order. The operation UUID identifies the LangGraph thread and the synthetic receipt. PostgreSQL stores the latest checkpoint and pending writes with the operation. The web process commits the local simulated receipt and dispatch checkpoint together. Restarting the worker reconciles the receipt and wakes the originating turn. A missing or inconsistent receipt leaves an unresolved outcome for manual review and blocks further dispatch for the order. The simulator has no external payment or support connection.

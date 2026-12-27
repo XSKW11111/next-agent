@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { approvalCard, approvalResult, description } from "../domain/approval";
 import type { ChatMessage } from "./history-messages";
 
 const batch = z.object({
@@ -7,7 +8,7 @@ const batch = z.object({
     z.object({
       seq: z.int().positive(),
       turnId: z.string().min(1),
-      kind: z.enum(["input", "progress", "completed", "failed"]),
+      kind: z.enum(["input", "progress", "completed", "failed", "approval", "dispatch", "resolution"]),
       text: z.string(),
     }),
   ),
@@ -34,9 +35,12 @@ function mergeEvents(history: readonly ChatEvent[], events: readonly ChatEvent[]
 }
 
 export function transcript(history: readonly ChatEvent[]) {
+  const approvals = new Map<string, z.infer<typeof approvalCard>>();
   const pending = new Set<string>();
   const progress = new Map<string, number>();
   const messages: ChatMessage[] = [];
+  const resolved = new Set<string>();
+  const dispatched = new Set<string>();
   for (const event of history) {
     if (event.kind === "input") pending.add(event.turnId);
     if (event.kind === "progress") progress.set(event.turnId, event.seq);
@@ -44,16 +48,39 @@ export function transcript(history: readonly ChatEvent[]) {
       pending.delete(event.turnId);
       progress.delete(event.turnId);
     }
+    if (event.kind === "dispatch") dispatched.add(approvalCard.parse(JSON.parse(event.text)).operationId);
+    if (event.kind === "resolution") resolved.add(approvalResult.parse(JSON.parse(event.text)).operationId);
   }
   for (const event of history) {
     if (event.kind === "progress" && progress.get(event.turnId) !== event.seq) continue;
+    let text = event.text;
+    if (event.kind === "dispatch") {
+      const card = approvalCard.parse(JSON.parse(text));
+      if (resolved.has(card.operationId)) continue;
+      text = description(card) + " — approved. Checking the simulated receipt.";
+    }
+    if (event.kind === "approval") {
+      const card = approvalCard.parse(JSON.parse(text));
+      if (resolved.has(card.operationId) || dispatched.has(card.operationId)) continue;
+      text = description(card) + ". No real funds will move. Expires " + card.expiresAt + ".";
+      if (pending.has(event.turnId)) approvals.set(String(event.seq), card);
+    }
+    if (event.kind === "resolution") {
+      const result = approvalResult.parse(JSON.parse(text));
+      text =
+        description(result) +
+        " — " +
+        (result.outcome === "unresolved"
+          ? "unresolved. Manual review required. Do not retry."
+          : result.outcome + ".");
+    }
     messages.push({
       id: String(event.seq),
       role: event.kind === "input" ? "user" : "assistant",
-      parts: [{ type: "text", text: event.text }],
+      parts: [{ type: "text", text }],
     });
   }
-  return { messages, active: pending.values().next().value };
+  return { messages, approvals, active: pending.values().next().value };
 }
 
 type Submission = {
