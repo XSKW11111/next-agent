@@ -50,6 +50,8 @@ const decision = z.object({
 });
 
 export const runSchema = z.object({
+  failed: z.boolean().default(false),
+  previousTurnFailed: z.boolean().default(false),
   turnStart: z.int().nonnegative().default(0),
   history: z.array(modelMessageSchema).default([]),
   plan: planSchema.optional(),

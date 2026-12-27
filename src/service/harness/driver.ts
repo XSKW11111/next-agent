@@ -102,8 +102,13 @@ async function dispatch(
 
 async function terminal(db: PoolClient, lease: Lease, state: RunState, runtime: Runtime, effect: Effect) {
   const outcome = (await runtime.extension?.finish(db, lease, state, effect)) ?? effect;
-  if (outcome.kind === "finish")
-    state.history.push({ role: "assistant", content: outcome.text, toolCalls: [] });
+  if (outcome.kind === "fail") state.failed = true;
+  if (outcome.kind === "finish" || outcome.kind === "fail")
+    state.history.push({
+      role: "assistant",
+      content: outcome.text,
+      toolCalls: [],
+    });
   return outcome;
 }
 

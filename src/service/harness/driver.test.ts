@@ -142,6 +142,43 @@ describe.skipIf(!connectionString)("step recovery", () => {
       operations: [{ status: "done" }],
     });
   });
+  it("gives a queued summary the visible parent failure without an incomplete provider exchange", async () => {
+    const { sessionId } = await start("Check availability");
+    await admit(pool, owner, {
+      sessionId,
+      lane: "next-turn",
+      requestId: crypto.randomUUID(),
+      text: "Summarize.",
+    });
+    const requests: ModelRequest[] = [];
+    await drain({
+      ...runtime,
+      decide: async (request) => {
+        if (request.messages.at(-1)?.content === "Summarize.") {
+          requests.push(request);
+          return reply("The check failed.");
+        }
+        if (request.messages.at(-1)?.content === "Check availability")
+          return reply("Looking up stock", [{ id: "stock", name: "search_products", arguments: "{}" }]);
+        return {
+          ...reply("Checking", [{ id: "partial", name: "search_products", arguments: "{}" }]),
+          metadata: { provider: "\u0000" },
+        };
+      },
+    });
+    const failure = "I couldn't complete this task within the available resources.";
+    const timeline = await events(pool, owner, sessionId, 0);
+    expect(timeline?.filter((event) => event.kind === "failed").map((event) => event.text)).toEqual([
+      failure,
+    ]);
+    expect(requests.map(({ messages }) => messages.filter((message) => message.role !== "system"))).toEqual([
+      [
+        { role: "user", content: "Check availability" },
+        { role: "assistant", content: failure, toolCalls: [] },
+        { role: "user", content: "Summarize." },
+      ],
+    ]);
+  });
   it("recovers a durable decision and preserves the first read when steering interrupts the second", async () => {
     const { sessionId, turnId } = await start("Read A and B");
     const reads: string[] = [];

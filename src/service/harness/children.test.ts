@@ -76,6 +76,20 @@ describe.skipIf(!connectionString)("session family", () => {
     await pool.query("drop schema " + schema + " cascade");
     await pool.end();
   });
+  it("offers only ready review stages until their prerequisites are complete", async () => {
+    const { sessionId, lease, state } = await start();
+    const first = state.plan?.stages[0];
+    if (!first || !state.plan) throw Error("missing review stage");
+    state.plan.stages.push({ ...first, id: "dependent", document: "A", dependsOn: [first.id] });
+    const offered = async () => {
+      const scope = await transaction(pool, (db) => children.prepare(db, lease, state));
+      return scope.tools.find((entry) => entry.name === "run_agent")?.parameters;
+    };
+    expect(await offered()).toMatchObject({ properties: { stageId: { enum: ["review"] } } });
+    first.status = "completed";
+    expect(await offered()).toMatchObject({ properties: { stageId: { enum: ["dependent"] } } });
+    await closeSession(pool, owner, sessionId);
+  });
   it("cancels old child work at goal admission, fences its lease and rejects cross-session closure", async () => {
     const { sessionId, lease } = await start();
     const child = await claim(pool);
