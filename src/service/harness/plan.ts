@@ -24,15 +24,28 @@ const partial = resolve.extend({
 const action = z.discriminatedUnion("action", [create, revise, resolve, partial]);
 
 export function planTool(state: RunState): ModelTool {
-  const schema = !state.plan
-    ? create
-    : state.goalVersion !== state.plan.goalVersion
-      ? revise
-      : z.union([resolve, partial, revise]);
+  const plan = state.plan;
+  const guidance =
+    "For delegation set the stage document to the authorized document ID. One action per decision. ";
+  if (!plan) {
+    return {
+      name: "update_plan",
+      description: guidance + "Create the plan without a revision.",
+      parameters: z.toJSONSchema(create),
+    };
+  }
+  const base = { revision: z.literal(plan.revision) };
+  const replacement = revise.extend(base);
+  const schema =
+    state.goalVersion !== plan.goalVersion
+      ? replacement
+      : z.union([resolve.extend(base), partial.extend(base), replacement]);
   return {
     name: "update_plan",
     description:
-      "For delegation set the stage document to the exact authorized document ID. One action per decision. Use the current revision. Cite tool call IDs from eligible evidence. For partial work describe the gap.",
+      guidance +
+      `Pass revision ${plan.revision} unchanged. The server increments it after acceptance. ` +
+      "Cite tool call IDs from eligible evidence. For partial work describe the gap.",
     parameters: z.toJSONSchema(schema),
   };
 }
@@ -80,7 +93,12 @@ export function applyPlan(state: RunState, raw: unknown) {
   if (!parsed.success) return reject("invalid plan arguments");
   const input = parsed.data;
   if (input.action === "create" && current) return reject("plan already exists");
-  if (input.action !== "create" && input.revision !== current?.revision) return reject("wrong revision");
+  if (input.action !== "create" && input.revision !== current?.revision)
+    return {
+      ...reject("wrong revision"),
+      expectedRevision: current?.revision ?? null,
+      receivedRevision: input.revision,
+    };
   if (input.action === "create" || input.action === "revise") {
     if (!validStages(input.stages)) return reject("duplicate, unknown or cyclic dependency");
     if (current && current.goalVersion === state.goalVersion && input.goal !== current.goal)
