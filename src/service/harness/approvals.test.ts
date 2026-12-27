@@ -45,21 +45,21 @@ async function drain(runtime = worker()) {
   throw Error("Expected idle worker");
 }
 
-async function start() {
+async function start(text = handoffPrompt) {
   const sessionId = crypto.randomUUID();
   await createSession(pool, sessionId, owner);
   const receipt = await admit(pool, owner, {
     sessionId,
     requestId: crypto.randomUUID(),
     lane: "next-turn",
-    text: handoffPrompt,
+    text,
   });
   if ("error" in receipt) throw Error(receipt.error);
   return sessionId;
 }
 
-async function propose() {
-  const sessionId = await start();
+async function propose(text = handoffPrompt) {
+  const sessionId = await start(text);
   await drain();
   const event = (await events(pool, owner, sessionId, 0))?.find((row) => row.kind === "approval");
   if (!event) throw Error("Missing approval");
@@ -166,7 +166,16 @@ describe.skipIf(!connectionString)("synthetic approval recovery", () => {
   it("publishes the verified outcome while preserving the model's false pending claim in the journal", async () => {
     const { sessionId, card } = await propose();
     expect(await decideApproval(pool, owner, sessionId, { ...card, decision: "approve" })).toBe(true);
-    const content = "*   **Status:** Pending human review (superseded by the handoff result)";
+    const content = [
+      "The support handoff for **DEMO-1** has been simulated.",
+      "",
+      "**Outcome:**",
+      "*   **Refund Amount:** $12.00 (1,200 cents)",
+      "*   **Operation ID:** `" + card.operationId + "`",
+      "*   **Status:** Pending human review (superseded by the handoff result)",
+      "",
+      "The system is now awaiting the human decision to finalize the transaction.",
+    ].join("\n");
     await drain({
       ...worker(),
       decide: async () => ({ message: { role: "assistant", content, toolCalls: [] } }),
@@ -181,7 +190,32 @@ describe.skipIf(!connectionString)("synthetic approval recovery", () => {
     expect(saved.rows).toEqual([{ proposal: content, published: "Synthetic handoff: confirmed." }]);
   });
 
-  it("retains a separate answer requested alongside the handoff", async () => {
+  it.each([
+    ["Two plus two is four. The handoff was confirmed.", "Two plus two is four."],
+    ["Two plus two is four. Status: awaiting approval.", "Two plus two is four."],
+    ["Two plus two is four.", "Two plus two is four."],
+    [
+      "The support handoff for **DEMO-1** has been simulated with a **$12.00 (1200 cents)** refund.\n\n" +
+        "**Outcome:** Confirmed (Operation ID: `8be097b3-f17e-4d85-b311-645dfb438b17`)\n\n" +
+        "And to answer your math question: **Two plus two is four.**",
+      "And to answer your math question: **Two plus two is four.**",
+    ],
+  ])("retains the independent answer in a single request for %s", async (content, answer) => {
+    const { sessionId, card } = await propose(handoffPrompt + " Also tell me what two plus two is.");
+    expect(await decideApproval(pool, owner, sessionId, { ...card, decision: "approve" })).toBe(true);
+    await drain({
+      ...worker(),
+      decide: async () => ({ message: { role: "assistant", content, toolCalls: [] } }),
+    });
+    expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe(
+      "Synthetic handoff: confirmed.\n\n" + answer,
+    );
+  });
+
+  it.each([
+    "Two plus two is four.\n**Status:** Pending human review",
+    "Status: awaiting approval. Two plus two is four.",
+  ])("retains a separate answer after steering for %s", async (content) => {
     const { sessionId, card } = await propose();
     expect(await decideApproval(pool, owner, sessionId, { ...card, decision: "approve" })).toBe(true);
     await admit(pool, owner, {
@@ -194,11 +228,7 @@ describe.skipIf(!connectionString)("synthetic approval recovery", () => {
     await drain({
       ...worker(),
       decide: async () => ({
-        message: {
-          role: "assistant",
-          content: "Two plus two is four.\n**Status:** Pending human review",
-          toolCalls: [],
-        },
+        message: { role: "assistant", content, toolCalls: [] },
       }),
     });
     expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe(
