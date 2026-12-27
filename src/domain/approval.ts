@@ -15,6 +15,7 @@ export const approvalCard = handoffDetails.extend({
 export const approvalDecision = approvalCard.extend({ decision: z.enum(["approve", "decline"]) });
 export const approvalOutcome = z.enum(["confirmed", "declined", "expired", "revoked", "unresolved"]);
 export const approvalResult = approvalCard.extend({ outcome: approvalOutcome });
+export const handoffReceipt = approvalResult.extend({ kind: z.literal("handoff.result") });
 
 export function description(details: z.infer<typeof handoffDetails>) {
   const refund =

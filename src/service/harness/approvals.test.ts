@@ -38,8 +38,8 @@ function worker(): Runtime {
   };
 }
 
-async function drain() {
-  for (let step = 0; step < 12; step++) if (!(await runStep(pool, worker()))) return;
+async function drain(runtime = worker()) {
+  for (let step = 0; step < 12; step++) if (!(await runStep(pool, runtime))) return;
   throw Error("Expected idle worker");
 }
 
@@ -194,6 +194,41 @@ describe.skipIf(!connectionString)("synthetic approval recovery", () => {
         .rowCount,
     ).toBe(1);
   }, 20000);
+
+  it("answers a later question from the simulated receipt when the provider failed after dispatch", async () => {
+    const { sessionId, card } = await propose();
+    expect(await decideApproval(pool, owner, sessionId, { ...card, decision: "approve" })).toBe(true);
+    await drain({
+      ...worker(),
+      async decide() {
+        throw Error("Provider unavailable after dispatch");
+      },
+    });
+    expect((await events(pool, owner, sessionId, 0))?.at(-1)?.kind).toBe("failed");
+    await admit(pool, owner, {
+      sessionId,
+      requestId: crypto.randomUUID(),
+      lane: "next-turn",
+      text: "Did it go through?",
+    });
+    const runtime = worker();
+    const prior: string[] = [];
+    await drain({
+      ...runtime,
+      async decide(request) {
+        for (const message of request.messages.slice(0, request.turnStart)) {
+          if (message.role === "runtime") prior.push(message.content);
+        }
+        return runtime.decide(request);
+      },
+    });
+    expect(prior.map((content) => JSON.parse(content))).toEqual([
+      { kind: "handoff.result", ...card, outcome: "confirmed" },
+    ]);
+    const timeline = await events(pool, owner, sessionId, 0);
+    expect(timeline?.at(-1)).toMatchObject({ kind: "completed", text: "Synthetic handoff: confirmed." });
+    expect(timeline?.filter((event) => event.kind === "dispatch")).toHaveLength(1);
+  });
 
   it("keeps an early steering wake-up from finishing before a backlogged receipt", async () => {
     const { sessionId, card } = await propose();

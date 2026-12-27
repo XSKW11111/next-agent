@@ -52,6 +52,15 @@ const decision = z.object({
 export const runSchema = z.object({
   failed: z.boolean().default(false),
   previousTurnFailed: z.boolean().default(false),
+  previousTurnReviews: z
+    .array(
+      z.object({
+        document: key,
+        status: z.literal("completed"),
+        evidenceRefs: z.array(z.string()).min(1),
+      }),
+    )
+    .optional(),
   turnStart: z.int().nonnegative().default(0),
   history: z.array(modelMessageSchema).default([]),
   plan: planSchema.optional(),

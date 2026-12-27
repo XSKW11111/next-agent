@@ -85,6 +85,18 @@ describe.skipIf(!connectionString)("session family", () => {
       const scope = await transaction(pool, (db) => children.prepare(db, lease, state));
       return scope.tools.find((entry) => entry.name === "run_agent")?.parameters;
     };
+    const read = (document: string) =>
+      transaction(pool, (db) =>
+        children.intercept(db, lease, state, {
+          operationId: crypto.randomUUID(),
+          status: "pending",
+          call: { id: "parent-read", name: "read_document", arguments: JSON.stringify({ document }) },
+        }),
+      );
+    expect((await read("B"))?.text).toContain("Invalid or unavailable assignment");
+    expect((await read("A"))?.text).toContain("Invalid or unavailable assignment");
+    expect(await offered()).toBeUndefined();
+    state.delegations = [];
     expect(await offered()).toMatchObject({ properties: { stageId: { enum: ["review"] } } });
     first.status = "completed";
     expect(await offered()).toMatchObject({ properties: { stageId: { enum: ["dependent"] } } });
@@ -145,6 +157,8 @@ describe.skipIf(!connectionString)("session family", () => {
     if (when === "before") expect(await complete()).toBe(true);
     await transition(pool, lease, async (db, current) => {
       current.cursor_seq = 1;
+      const scope = await children.prepare(db, current, state);
+      expect(scope.tools.map((entry) => entry.name)).toContain("wait_agent");
       const status = await children.intercept(db, current, state, {
         operationId: crypto.randomUUID(),
         status: "pending",
@@ -246,6 +260,7 @@ describe.skipIf(!connectionString)("session family", () => {
     const scoped = { task: "review B", document: "B", stageId: "review" };
     expect((await attempt("mismatch", "run_agent", { ...scoped, document: "C" }))?.text).toContain("error");
     expect((await attempt("delegate", "read_document", { document: "C" }))?.text).toContain("error");
+    expect((await attempt("second", "run_agent", scoped))?.text).toContain("error");
     expect((await attempt("delegate", "run_agent", scoped))?.text).toContain("error");
     for (const id of ["__proto__", "prototype", "constructor", "toString"]) {
       expect((await attempt(id, "run_agent", scoped))?.text).toContain("error");

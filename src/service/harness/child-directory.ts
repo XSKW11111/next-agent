@@ -85,6 +85,16 @@ export async function reserve(
     state.goalVersion !== lease.goal_version
   )
     return undefined;
+  if ("document" in input) {
+    const grants = state.delegations.filter((grant) => grant.active && grant.stageId === stage.id);
+    if (grants.length) {
+      const assigned = await db.query(
+        "select from agent_requests where parent_turn=$1 and request_id=any($2::uuid[]) and outcome is distinct from 'failed'",
+        [lease.id, grants.map((grant) => grant.requestId)],
+      );
+      if (assigned.rowCount) return undefined;
+    }
+  }
   const childId = "childId" in input ? input.childId : crypto.randomUUID();
   if ("childId" in input) {
     const known = (await directory(db, lease)).find((entry) => entry.childId === childId);

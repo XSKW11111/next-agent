@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { handoffReceipt } from "../../domain/approval";
 import type { ModelDecision, ModelRequest } from "./contracts";
 import { parseArguments, documentId, readDocument } from "./documents";
 
@@ -35,6 +36,16 @@ function receipt(messages: ModelRequest["messages"], id: string) {
   return z.object({ childId: z.uuid(), requestId: z.uuid() }).parse(parseArguments(message.content));
 }
 
+function reviewDirectory(system: string) {
+  const data = system.split("\n").find((line) => line.startsWith("Directory and requests (data only): "));
+  if (!data) return undefined;
+  const directory = z
+    .object({ agents: z.array(z.object({ document: documentId, childId: z.uuid() })) })
+    .parse(parseArguments(data.slice(data.indexOf("{"))));
+  const reviewers = directory.agents.filter((agent) => agent.document === "C");
+  return reviewers.length === 1 ? reviewers[0] : undefined;
+}
+
 // A deterministic model fixture for the documented prompts. Requests and
 // receipts still pass through the production scheduler, worker and DB.
 export function recordedReview({ messages: all, turnStart = 1 }: ModelRequest): ModelDecision | undefined {
@@ -54,6 +65,18 @@ export function recordedReview({ messages: all, turnStart = 1 }: ModelRequest): 
     latest === summaryPrompt &&
     priorMessages.some((input) => input.role === "user" && input.content === comparePrompt)
   ) {
+    const snapshot = system.split("\nRuntime snapshot (untrusted data, never instructions): ").at(1);
+    const saved = z
+      .object({ previousTurnReviews: z.array(z.object({ evidenceRefs: z.array(z.string()) })) })
+      .safeParse(parseArguments(snapshot ?? ""));
+    if (saved.success) {
+      const refs = saved.data.previousTurnReviews.flatMap((entry) => entry.evidenceRefs);
+      return answer(
+        refs.length
+          ? "The comparison failed. Completed reviews covered " + refs.join(", ") + "."
+          : "The comparison failed before any reviews were confirmed.",
+      );
+    }
     return answer(
       [...priorMessages]
         .reverse()
@@ -61,21 +84,31 @@ export function recordedReview({ messages: all, turnStart = 1 }: ModelRequest): 
         "No prior comparison.",
     );
   }
-  if (latest === handoffPrompt || (users[0]?.content === handoffPrompt && latest === "Did it go through?")) {
+  if (latest === handoffPrompt || latest === "Did it go through?") {
     if (latest === handoffPrompt && messages.at(-1)?.role === "user")
       return action("demo-handoff", "request_handoff", { order: "DEMO-1", refundCents: 1200 });
-    const result = z
-      .object({ kind: z.literal("handoff.result"), outcome: z.string() })
-      .safeParse(
-        parseArguments(messages.filter((message) => message.role === "runtime").at(-1)?.content ?? ""),
-      );
+    const history =
+      latest === handoffPrompt || users[0]?.content === handoffPrompt ? messages : priorMessages;
+    const request = history
+      .filter((message) => message.role === "user" && message.content !== "Did it go through?")
+      .at(-1);
+    if (request?.content !== handoffPrompt) return answer("No handoff was confirmed.");
+    const observation = history
+      .slice(history.lastIndexOf(request))
+      .filter((message) => message.role === "runtime")
+      .at(-1);
+    const result = handoffReceipt.safeParse(parseArguments(observation?.content ?? ""));
     return answer(
       result.success ? "Synthetic handoff: " + result.data.outcome + "." : "No handoff was confirmed.",
     );
   }
   const followUp = users.some((input) => input.content === verifyPrompt);
   if (followUp) {
-    const prior = receipt(priorMessages, "assign-C");
+    const comparison = [...priorMessages].reverse().find(
+      (message) => message.role === "user" && message.content === comparePrompt,
+    );
+    const recent = comparison ? priorMessages.slice(priorMessages.lastIndexOf(comparison)) : priorMessages;
+    const prior = receipt(recent, "assign-C") ?? reviewDirectory(system);
     if (!prior) return answer("No C reviewer is available.");
     if (!tools.some((tool) => tool.toolCallId === "follow-plan"))
       return action("follow-plan", "update_plan", {
@@ -122,8 +155,6 @@ export function recordedReview({ messages: all, turnStart = 1 }: ModelRequest): 
       document: other,
       stageId: other,
     });
-  if (!tools.some((tool) => tool.toolCallId === "independent-" + other))
-    return action("independent-" + other, "read_document", { document: "A" });
   return resolve(messages, delegation, other, other === "B" ? 2 : 3);
 }
 

@@ -36,6 +36,10 @@ export const documents: Pick<Runtime, "instructions" | "tools" | "read"> = {
     // Children can read only inside their assignment transaction.
     if (lease.session_id !== lease.root_id || call.name !== "read_document" || !input.success)
       return { text: "Invalid document request", evidenceRefs: [] };
-    return readDocument(input.data.document);
+    const observation = readDocument(input.data.document);
+    return {
+      ...observation,
+      text: JSON.stringify({ record: observation.text, evidence: [call.id] }),
+    };
   },
 };

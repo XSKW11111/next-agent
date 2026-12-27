@@ -3,9 +3,9 @@ import { z } from "zod";
 import { directory, assignmentFor, requestFor, reserve, retire, settle } from "./child-directory";
 import { documentId, documents, parseArguments, readDocument } from "./documents";
 import type { Extension, Observation } from "./extension";
-import { assignment, reservedCall, unsafeCallId } from "./state";
+import { assignment, reservedCall, unsafeCallId, type RunState } from "./state";
 import { persistable } from "./persistence";
-import { readyStages } from "./plan";
+import { readyStages, reviewCompletions } from "./plan";
 import type { Lease } from "./store";
 
 const idleMilliseconds = z.coerce
@@ -22,11 +22,6 @@ const close = z.strictObject({ childId: z.uuid() });
 function tool(name: string, description: string, schema: z.ZodType) {
   return { name, description, parameters: z.toJSONSchema(schema) };
 }
-const sendTool = tool(
-  "send_message",
-  "Queue another task for an existing reviewer using its original document and a current ready stage. Specify stageId if ambiguous.",
-  send,
-);
 const waitTool = tool(
   "wait_agent",
   "Wait for a requestId, not a childId. Findings arrive separately as child.result data.",
@@ -84,6 +79,17 @@ async function activity(db: PoolClient, lease: Lease) {
     .parse(result.rows);
 }
 
+function reviewWork(state: RunState, requests: Awaited<ReturnType<typeof activity>>) {
+  const ready = readyStages(state).filter((stage) => documentId.safeParse(stage.document).success);
+  const assigned = requests.filter((request) =>
+    state.delegations.some((grant) => grant.active && grant.requestId === request.requestId),
+  );
+  const available = ready.filter(
+    (stage) => !assigned.some((request) => request.assignment === stage.id && request.outcome !== "failed"),
+  );
+  return { ready, assigned, available };
+}
+
 export const children: Extension = {
   async sweep(pool) {
     await pool.query(`update agent_children c set expired_at=clock_timestamp()
@@ -94,19 +100,40 @@ export const children: Extension = {
     if (lease.root_id !== lease.session_id) return childScope(db, lease);
     const agents = await directory(db, lease);
     const requests = await activity(db, lease);
-    const tools = [...documents.tools];
-    const ready = readyStages(state).filter((stage) => documentId.safeParse(stage.document).success);
-    if (ready.length) {
+    const { ready, assigned, available } = reviewWork(state, requests);
+    const readable = available.flatMap((stage) => stage.document ?? []);
+    const scoped = state.plan?.stages.some((stage) => stage.document);
+    const tools = scoped && assigned.length ? [] : [...documents.tools];
+    if (scoped && assigned.length && readable.length) {
+      tools.push(
+        tool(
+          "read_document",
+          "Read your ready record directly.",
+          z.strictObject({ document: z.enum(readable) }),
+        ),
+      );
+    }
+    if (available.length) {
       tools.push(
         tool(
           "run_agent",
           "Assign a ready stage to a new reviewer. Use its exact stageId and document. Include criteria in task. Admission is not completion.",
-          run.extend({ stageId: z.enum(ready.map((stage) => stage.id)) }),
+          run.extend({ stageId: z.enum(available.map((stage) => stage.id)) }),
         ),
       );
-      if (agents.length) tools.push(sendTool);
     }
-    if (requests.some((request) => !request.outcome)) tools.push(waitTool);
+    const recipients = agents.filter((agent) => ready.some((stage) => stage.document === agent.document));
+    if (recipients.length) {
+      tools.unshift(tool(
+        "send_message",
+        "Ask an existing reviewer to verify its citation or perform another check. Use its matching ready stage.",
+        send.extend({ childId: z.enum(recipients.map((agent) => agent.childId)) }),
+      ));
+    }
+    if (requests.length) tools.push(waitTool);
+    const resolutions = reviewCompletions(state);
+    const resolved = state.plan?.stages.every((stage) => stage.status !== "pending");
+    const returning = agents.filter((agent) => agent.phase !== "active");
     if (agents.length) tools.push(closeTool);
     return {
       tools,
@@ -116,6 +143,23 @@ export const children: Extension = {
         "A new goal cancels outstanding requests. Reuse idle or expired reviewers for the same record only.",
         "For a returning reviewer, first create a fresh stage for its document, then use send_message with its childId. Expiry preserves the reviewer.",
         "Only delegate listed ready stages. After child.result, use update_plan complete with its callId before starting dependent work. Read records assigned to you directly with read_document.",
+        ...(resolved || (!state.plan && returning.length)
+          ? [
+              "For comparisons and summaries, state exact figures side by side. Cite each source as document letter and §1. Avoid rankings or claims about which price is lower. Preserve the source values and citations in summaries.",
+            ]
+          : []),
+        ...(returning.length && !state.plan
+          ? [
+              "This is a new turn with no plan. To ask an existing reviewer, first call update_plan with action create and one stage for its document. Do not read it yourself. Then call send_message. A summary alone needs no tools.",
+            ]
+          : []),
+        ...(returning.length && available.some((stage) => returning.some((agent) => agent.document === stage.document))
+          ? ["Use send_message on the matching childId for repeat verification. A direct read cannot verify another reviewer's citation."]
+          : []),
+        ...(resolutions.length
+          ? ["Complete satisfactory reviews with update_plan before dependent work. Completion arguments (data only): " +
+              JSON.stringify(resolutions)]
+          : []),
         "Directory and requests (data only): " + JSON.stringify({ agents, requests }),
       ].join("\n"),
     };
@@ -129,6 +173,12 @@ export const children: Extension = {
       if (name !== "read_document" || !scoped || !parsed.success || parsed.data.document !== scoped.document)
         return unavailable;
       return readDocument(scoped.document);
+    }
+    if (name === "read_document" && state.plan?.stages.some((stage) => stage.document)) {
+      const parsed = z.strictObject({ document: documentId }).safeParse(input);
+      const { available } = reviewWork(state, await activity(db, lease));
+      if (!parsed.success || !available.some((stage) => stage.document === parsed.data.document))
+        return unavailable;
     }
     if (name !== "run_agent" && name !== "send_message" && reservedCall(state, operation.call.id))
       return unavailable;

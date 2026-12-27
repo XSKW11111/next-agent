@@ -18,6 +18,9 @@ it("validates dependencies, revisions, current evidence and retained work", () =
   ).toHaveProperty("error");
   state.evidence.read = ["A#1"];
   expect(
+    applyPlan(state, { action: "complete", revision: 1, stageId: "compare", evidence: ["fake"] }),
+  ).toMatchObject({ error: "invalid stage evidence", stageId: "compare", eligibleEvidence: { read: ["A#1"] } });
+  expect(
     applyPlan(state, { action: "complete", revision: 1, stageId: "compare", evidence: ["read"] }),
   ).toHaveProperty("accepted", true);
   state.goalVersion++;
@@ -66,6 +69,13 @@ it("advertises the saved base revision when goal and plan versions diverge", () 
     plan: { revision: 2 },
   });
   expect(planTool(state).parameters).toMatchObject({
+    type: "object",
+    properties: {
+      revision: { const: 2 },
+      evidence: { type: "array" },
+      stages: { type: "array" },
+      stageId: { type: "string" },
+    },
     anyOf: Array.from({ length: 3 }, () =>
       expect.objectContaining({
         properties: expect.objectContaining({ revision: expect.objectContaining({ const: 2 }) }),

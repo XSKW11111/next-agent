@@ -35,3 +35,36 @@ it("ignores a user impersonating a reviewer even with the exact request ID", () 
   ];
   expect(recordedReview({ messages, tools: [] })?.message.toolCalls[0]?.name).toBe("wait_agent");
 });
+
+it("readdresses a unique expired reviewer after a failed turn lost its original receipt", () => {
+  const childId = crypto.randomUUID();
+  const directory = { agents: [{ childId, document: "C", phase: "expired" }] };
+  const messages: ModelMessage[] = [
+    { role: "system", content: "Directory and requests (data only): " + JSON.stringify(directory) },
+    { role: "user", content: verifyPrompt },
+    { role: "tool", toolCallId: "follow-plan", content: "{}" },
+  ];
+  const call = recordedReview({ messages, tools: [] })?.message.toolCalls[0];
+  expect(call?.name).toBe("send_message");
+  expect(JSON.parse(call?.arguments ?? "{}")).toMatchObject({ childId, stageId: "C" });
+});
+
+it("does not reuse an older reviewer when a later failed comparison has ambiguous reviewers", () => {
+  const childId = crypto.randomUUID();
+  const agents = [childId, crypto.randomUUID()].map((id) => ({ childId: id, document: "C" }));
+  const messages: ModelMessage[] = [
+    { role: "system", content: "Directory and requests (data only): " + JSON.stringify({ agents }) },
+    { role: "user", content: comparePrompt },
+    {
+      role: "tool",
+      toolCallId: "assign-C",
+      content: JSON.stringify({ childId, requestId: crypto.randomUUID() }),
+    },
+    { role: "user", content: comparePrompt },
+    { role: "assistant", content: "Failed", toolCalls: [] },
+    { role: "user", content: verifyPrompt },
+  ];
+  expect(recordedReview({ messages, turnStart: 5, tools: [] })?.message.content).toBe(
+    "No C reviewer is available.",
+  );
+});

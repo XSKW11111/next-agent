@@ -9,6 +9,9 @@ import { runSchema } from "./state";
 import type { Runtime } from "./extension";
 import type { ModelToolCall, ModelRequest } from "./contracts";
 import { duplicatePlan, interruptedSearch } from "./baseline";
+import { children } from "./children";
+import { documents } from "./documents";
+import { comparePrompt, recordedReview, summaryPrompt } from "./recorded-review";
 
 const schema = "steps_" + crypto.randomUUID().replaceAll("-", "");
 const connectionString = process.env.AGENT_TEST_DATABASE_URL;
@@ -46,6 +49,7 @@ describe.skipIf(!connectionString)("step recovery", () => {
     await pool.query("create schema " + schema);
     await pool.query(await readFile("supabase/migrations/20261227000000_agent.sql", "utf8"));
     await pool.query(await readFile("supabase/migrations/20261227000050_agent_budget.sql", "utf8"));
+    await pool.query(await readFile("supabase/migrations/20261227000100_agent_children.sql", "utf8"));
   });
   afterAll(async () => {
     await pool.query("drop schema " + schema + " cascade");
@@ -178,6 +182,43 @@ describe.skipIf(!connectionString)("step recovery", () => {
         { role: "user", content: "Summarize." },
       ],
     ]);
+  });
+  it("keeps confirmed review references in a failed turn summary without reusing findings or grants", async () => {
+    const { sessionId } = await start(comparePrompt);
+    await admit(pool, owner, {
+      sessionId,
+      lane: "next-turn",
+      requestId: crypto.randomUUID(),
+      text: summaryPrompt,
+    });
+    const summaries: ModelRequest[] = [];
+    await drain({
+      ...documents,
+      extension: children,
+      async decide(request) {
+        if (request.messages.at(-1)?.content === summaryPrompt) {
+          summaries.push(request);
+          return reply("The comparison failed after the review.");
+        }
+        if (request.messages.some((message) => message.role === "runtime"))
+          throw Error("Provider failed after the review arrived");
+        const decision = recordedReview(request);
+        if (!decision) throw Error("Unexpected request");
+        return decision;
+      },
+    });
+    expect(summaries).toHaveLength(1);
+    expect(summaries.map((request) => recordedReview(request)?.message.content)).toEqual([
+      "The comparison failed. Completed reviews covered B#1.",
+    ]);
+    const messages = summaries[0]?.messages;
+    expect(messages?.[0]?.content).toContain("The preceding turn failed");
+    expect(messages?.[0]?.content).toContain('"eligibleEvidence":{}');
+    expect(messages?.[0]?.content).toContain('"plan":null');
+    expect(JSON.stringify(messages)).not.toMatch(/Birch|Atlas|assign-B|source-A/);
+    expect(messages?.[0]?.content).toContain(
+      '"previousTurnReviews":[{"document":"B","status":"completed","evidenceRefs":["B#1"]}]',
+    );
   });
   it("recovers a durable decision and preserves the first read when steering interrupts the second", async () => {
     const { sessionId, turnId } = await start("Read A and B");
