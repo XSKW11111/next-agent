@@ -93,6 +93,7 @@ describe.skipIf(!connectionString)("independent assignments", () => {
               goal: "review",
               stages: ["A", "B"].map((id) => ({
                 id,
+                document: id,
                 description: "Review " + id,
                 criteria: ["cite"],
                 dependsOn: [],
@@ -114,7 +115,7 @@ describe.skipIf(!connectionString)("independent assignments", () => {
             if (!tool) throw Error("missing receipt");
             const { requestId } = z.object({ requestId: z.uuid() }).parse(JSON.parse(tool.content));
             const result = request.messages.find(
-              (message) => message.role === "user" && message.content.includes(requestId),
+              (message) => message.role === "runtime" && message.content.includes(requestId),
             );
             if (!result) return requestTools(action("wait_agent", "wait" + ++attempt, { requestId }));
             const { outcome } = z.object({ outcome: z.string() }).parse(JSON.parse(result.content));
