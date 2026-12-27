@@ -32,7 +32,7 @@ export function planTool(state: RunState): ModelTool {
   return {
     name: "update_plan",
     description:
-      "One action per decision. Use the current revision. Cite tool call IDs from eligible evidence. For partial work describe the gap.",
+      "For delegation set the stage document to the exact authorized document ID. One action per decision. Use the current revision. Cite tool call IDs from eligible evidence. For partial work describe the gap.",
     parameters: z.toJSONSchema(schema),
   };
 }
@@ -56,7 +56,19 @@ export function readyStages(state: RunState) {
   return plan.stages.filter(
     (stage) =>
       stage.status === "pending" &&
-      stage.dependsOn.every((id) => plan.stages.some((other) => other.id === id && other.status === "completed")),
+      stage.dependsOn.every((id) =>
+        plan.stages.some((other) => other.id === id && other.status === "completed"),
+      ),
+  );
+}
+
+function sameAssignment(stage: z.infer<typeof assignment>, candidate: z.infer<typeof assignment>) {
+  return (
+    candidate.id === stage.id &&
+    candidate.document === stage.document &&
+    candidate.description === stage.description &&
+    JSON.stringify(stage.criteria) === JSON.stringify(candidate.criteria) &&
+    JSON.stringify(stage.dependsOn) === JSON.stringify(candidate.dependsOn)
   );
 }
 
@@ -77,17 +89,23 @@ export function applyPlan(state: RunState, raw: unknown) {
       current &&
       current.stages.some(
         (stage) =>
-          stage.status !== "pending" &&
-          !input.stages.some(
-            (candidate) =>
-              candidate.id === stage.id &&
-              candidate.description === stage.description &&
-              JSON.stringify(stage.criteria) === JSON.stringify(candidate.criteria) &&
-              JSON.stringify(stage.dependsOn) === JSON.stringify(candidate.dependsOn),
-          ),
+          stage.status !== "pending" && !input.stages.some((candidate) => sameAssignment(stage, candidate)),
       )
     )
       return reject("retain resolved stages and their evidence");
+    // A revision can replace a pending stage while retaining its ID and goal.
+    // Retire the old grant permanently, including evidence already consumed.
+    for (const grant of state.delegations) {
+      const prior = current?.stages.find((stage) => stage.id === grant.stageId);
+      if (
+        !prior ||
+        current?.goalVersion !== state.goalVersion ||
+        !input.stages.some((candidate) => sameAssignment(prior, candidate))
+      ) {
+        grant.active = false;
+        delete state.evidence[grant.callId];
+      }
+    }
     state.plan = {
       goal: input.goal,
       revision: (current?.revision ?? 0) + 1,
@@ -104,9 +122,14 @@ export function applyPlan(state: RunState, raw: unknown) {
     const stage = readyStages(state).find((candidate) => candidate.id === input.stageId);
     if (!current || !stage) return reject("stage not ready");
     const eligible = new Set([
-      ...Object.keys(state.evidence),
+      ...Object.keys(state.evidence).filter((id) => {
+        const grant = state.delegations.find((entry) => entry.callId === id);
+        return !grant || (grant.active && grant.stageId === stage.id && grant.document === stage.document);
+      }),
       ...current.stages
-        .filter((other) => stage.dependsOn.includes(other.id) && other.evidenceGoalVersion === state.goalVersion)
+        .filter(
+          (other) => stage.dependsOn.includes(other.id) && other.evidenceGoalVersion === state.goalVersion,
+        )
         .flatMap((other) => other.evidence),
     ]);
     if (input.evidence.some((id) => !eligible.has(id))) return reject("invalid stage evidence");

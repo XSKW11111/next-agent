@@ -178,3 +178,17 @@ test.each([[" ", "update_plan"], ["plan-1", "\t"]])("rejects whitespace-only too
   }));
   await expect(decide({ messages: duplicatePlan.request, tools })).rejects.toThrow("Invalid OpenRouter decision");
 });
+
+test("a delayed reviewer report stays distinct from user steering and the paired tool receipt",async()=>{
+ const mock=vi.fn<typeof fetch>(async()=>Response.json({choices:[{message:{role:"assistant",content:"done"}}]}));
+ const decide=openRouterDecision(config,mock);
+ await decide({messages:[
+ {role:"assistant",content:"",toolCalls:[{id:"delegate",name:"run_agent",arguments:"{}"}]},
+ {role:"tool",toolCallId:"delegate",content:"accepted"},
+ {role:"runtime",content:"Review evidence"},
+ {role:"user",content:"Use C instead"}
+ ],tools:[]});
+ const wire=JSON.parse(String(mock.mock.calls[0]?.[1]?.body)).messages;
+ expect(wire.map((message:{role:string})=>message.role)).toEqual(["assistant","tool","assistant","user"]);
+ expect(wire[2]).toMatchObject({name:"runtime_data",content:expect.stringContaining("Review evidence")});
+});

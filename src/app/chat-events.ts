@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { ChatMessage } from "./history-messages";
 
 const batch = z.object({
+  closed: z.boolean().default(false),
   events: z.array(
     z.object({
       seq: z.int().positive(),
@@ -14,9 +15,16 @@ const batch = z.object({
 
 export type ChatEvent = z.infer<typeof batch>["events"][number];
 
+export function replayBatch(history: readonly ChatEvent[], body: unknown) {
+  const parsed = batch.parse(body);
+  return { history: mergeEvents(history, parsed.events), closed: parsed.closed };
+}
 export function appendEvents(history: readonly ChatEvent[], body: unknown) {
+  return replayBatch(history, body).history;
+}
+function mergeEvents(history: readonly ChatEvent[], events: readonly ChatEvent[]) {
   const next = [...history];
-  for (const event of batch.parse(body).events) {
+  for (const event of events) {
     const cursor = next.at(-1)?.seq ?? 0;
     if (event.seq <= cursor) continue;
     if (event.seq !== cursor + 1) throw new Error("Event sequence gap");

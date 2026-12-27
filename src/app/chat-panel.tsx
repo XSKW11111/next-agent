@@ -1,6 +1,7 @@
 "use client";
 
-import { appendEvents, submission, transcript, type ChatEvent } from "./chat-events";
+import { useChat } from "@ai-sdk/react";
+import { replayBatch, submission, transcript, type ChatEvent } from "./chat-events";
 import dynamic from "next/dynamic";
 import { useEffect, useRef, useState } from "react";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
@@ -23,15 +24,15 @@ export function ChatPanel({ sessionId }: { sessionId: string }) {
 
 function ChatThread({ sessionId }: { sessionId: string }) {
   const endpoint = `/api/chat/sessions/${sessionId}/messages`;
-  const [history, setHistory] = useState<readonly ChatEvent[]>([]);
+  const { messages, setMessages } = useChat<ChatMessage>({ id: sessionId });
+  const [active, setActive] = useState<string>();
   const [input, setInput] = useState("");
   const [ready, setReady] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
-  const pending = useRef<ReturnType<typeof submission> | undefined>(undefined);
   const [changeGoal, setChangeGoal] = useState(false);
+  const pending = useRef<ReturnType<typeof submission> | undefined>(undefined);
   const [steer, setSteer] = useState<string>();
-  const { messages, active } = transcript(history);
   const canSend = sendAllowed({
     failed: false,
     restoreHistory: true,
@@ -40,39 +41,61 @@ function ChatThread({ sessionId }: { sessionId: string }) {
   });
 
   useEffect(() => {
-    const controller = new AbortController();
+    let stream: EventSource;
     let timer: ReturnType<typeof setTimeout>;
     let received: readonly ChatEvent[] = [];
-    async function read() {
-      try {
-        const response = await fetch(`${endpoint}?after=${received.at(-1)?.seq ?? 0}`, {
-          signal: controller.signal,
-          cache: "no-store",
-        });
-        if (response.status === 404) {
-          setReady(false);
-          setError("Session unavailable. Reload to start again.");
+    let stopped = false;
+    function unavailable() {
+      stopped = true;
+      stream.close();
+      clearTimeout(timer);
+      setReady(false);
+      setError("Session unavailable. Start a new session.");
+    }
+    function connect() {
+      if (stopped) return;
+      stream = new EventSource(`${endpoint}?after=${received.at(-1)?.seq ?? 0}`);
+      function reconnect() {
+        if (stopped) return;
+        const terminal = stream.readyState === EventSource.CLOSED;
+        if (terminal) {
+          unavailable();
           return;
         }
-        if (!response.ok) throw new Error("Replay unavailable");
-        const body: unknown = await response.json();
-        if (controller.signal.aborted) return;
-        const next = appendEvents(received, body);
-        if (next.length !== received.length) setHistory(next);
-        received = next;
-        setReady(true);
-      } catch {
-        if (controller.signal.aborted) return;
+        stream.close();
         setReady(false);
+        setError("Reconnecting to the session…");
+        timer = setTimeout(connect, 1000);
       }
-      timer = setTimeout(read, 1000);
+      stream.onerror = reconnect;
+      stream.onmessage = (event) => {
+        try {
+          if (stopped) return;
+          const { history: next, closed } = replayBatch(received, JSON.parse(event.data));
+          if (next.length !== received.length) {
+            const view = transcript(next);
+            setMessages(view.messages);
+            setActive(view.active);
+          }
+          received = next;
+          if (closed) {
+            unavailable();
+            return;
+          }
+          setReady(true);
+          setError((current) => (current === "Reconnecting to the session…" ? "" : current));
+        } catch {
+          reconnect();
+        }
+      };
     }
-    void read();
+    connect();
     return () => {
-      controller.abort();
+      stopped = true;
+      stream.close();
       clearTimeout(timer);
     };
-  }, [endpoint]);
+  }, [endpoint, setMessages]);
 
   async function submit() {
     const text = input.trim();
@@ -86,7 +109,17 @@ function ChatThread({ sessionId }: { sessionId: string }) {
         headers: { "content-type": "application/json" },
         body: JSON.stringify(pending.current),
       });
+      if (response.status === 404) {
+        setReady(false);
+        setError("Session unavailable. Start a new session.");
+        return;
+      }
       if (response.status === 409) {
+        if (!steer) {
+          setReady(false);
+          setError("Session closed. Start a new session.");
+          return;
+        }
         pending.current = undefined;
         setError("That turn closed. Send your message as a new turn.");
         setSteer(undefined);
@@ -138,10 +171,10 @@ function ChatLayout({
   onInput,
   onSubmit,
 }: {
-  notice: string;
-  active: string | undefined;
   changeGoal: boolean;
   onChangeGoal: (value: boolean) => void;
+  notice: string;
+  active: string | undefined;
   steer: string | undefined;
   onSteer: (target: string | undefined) => void;
   messages: readonly ChatMessage[];
@@ -157,7 +190,7 @@ function ChatLayout({
         <ChatHeading />
         <ChatTranscript>
           {messages.length === 0 ? (
-            <p className="text-sm text-muted">Ask about an order, a product, or a person.</p>
+            <p className="text-sm text-muted">Ask to compare documents A, B and C.</p>
           ) : null}
           {messages.map((message) => {
             const cards = toolCardsOf(message);
@@ -207,7 +240,7 @@ function ChatLayout({
               checked={changeGoal}
               onChange={(event) => onChangeGoal(event.target.checked)}
             />
-            Replace the current goal
+            Change the goal and cancel outstanding assignments
           </label>
         )}
         <ChatComposer input={input} canSend={canSend} onInput={onInput} onSubmit={onSubmit} />

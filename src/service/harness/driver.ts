@@ -6,7 +6,7 @@ import type { ModelDecision, ModelRequest, Operation } from "./contracts";
 import { capabilities, context, drainInputs } from "./context";
 import type { Observation, Runtime } from "./extension";
 import { applyPlan } from "./plan";
-import { runSchema, type RunState } from "./state";
+import { reservedCall, runSchema, type RunState } from "./state";
 import { claim, publish, transition, type Effect, type Lease } from "./store";
 
 export type { Runtime } from "./extension";
@@ -44,7 +44,7 @@ function supersede(state: RunState, batch: Batch) {
 
 function observe(state: RunState, batch: Batch, operation: Entry, observation: Observation): Effect {
   complete(operation, observation.text);
-  if (observation.evidenceRefs.length && !["__proto__", "constructor", "prototype"].includes(operation.call.id))
+  if (observation.evidenceRefs.length && !reservedCall(state, operation.call.id))
     state.evidence[operation.call.id] = observation.evidenceRefs;
   if (batch.operations.every((operation) => operation.status === "done")) pair(state, batch);
   if (observation.parkFor) return { kind: "park", requestId: observation.parkFor };
@@ -75,7 +75,7 @@ async function dispatch(
   const { call, operationId } = operation;
   if (
     batch.operations.filter((entry) => entry.call.id === call.id).length !== 1 ||
-    Object.hasOwn(state.evidence, call.id)
+    reservedCall(state, call.id)
   )
     return reject("duplicate tool call ID");
   const scope = await capabilities(db, lease, state, runtime);
@@ -100,7 +100,8 @@ async function dispatch(
 
 async function terminal(db: PoolClient, lease: Lease, state: RunState, runtime: Runtime, effect: Effect) {
   const outcome = (await runtime.extension?.finish(db, lease, state, effect)) ?? effect;
-  if (outcome.kind === "finish") state.history.push({ role: "assistant", content: outcome.text, toolCalls: [] });
+  if (outcome.kind === "finish")
+    state.history.push({ role: "assistant", content: outcome.text, toolCalls: [] });
   return outcome;
 }
 
@@ -314,7 +315,8 @@ async function perform(pool: Pool, lease: Lease, runtime: Runtime, job: External
       } else {
         if (job.inputSeq !== current.input_seq) return again;
         state.retries++;
-        if (book.shared.retries + 1 > (runtime.limits ?? limits).retries) state.error = "provider unavailable";
+        if (book.shared.retries + 1 > (runtime.limits ?? limits).retries)
+          state.error = "provider unavailable";
       }
       return again;
     }
@@ -323,7 +325,10 @@ async function perform(pool: Pool, lease: Lease, runtime: Runtime, job: External
     if (!batch || !operation || operation.status !== "started") throw Error("Read intent lost");
     if (!observation) {
       state.retries++;
-      if (book.shared.retries + 1 <= (runtime.limits ?? limits).retries && current.input_seq === batch.inputSeq)
+      if (
+        book.shared.retries + 1 <= (runtime.limits ?? limits).retries &&
+        current.input_seq === batch.inputSeq
+      )
         return again;
     }
     return observe(state, batch, operation, observation ?? reject("read failed"));

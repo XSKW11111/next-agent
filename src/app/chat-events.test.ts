@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { appendEvents, submission, transcript } from "./chat-events";
+import { replayBatch, appendEvents, submission, transcript } from "./chat-events";
 
 test("replayed progress collapses when a final message arrives while a follow-up stays queued", () => {
   const first = appendEvents([], {
@@ -44,4 +44,17 @@ test("replacing a goal has distinct admission identity from clarifying it", () =
   expect(replacement.turnId).not.toEqual(correction.turnId);
   expect(replacement.changeGoal).toBe(true);
   expect(submission(replacement, "use C", "active", true)).toEqual(replacement);
+});
+
+test("terminal replay keeps history and clears an unfinished turn", () => {
+  const loaded = appendEvents([], { events: [{ kind: "input", seq: 1, turnId: "a", text: "Question" }] });
+  const final = replayBatch(loaded, {
+    events: [{ kind: "failed", seq: 2, turnId: "a", text: "Session closed." }],
+    closed: true,
+  });
+  expect(final.closed).toBe(true);
+  expect(transcript(final.history)).toMatchObject({
+    active: undefined,
+    messages: [{ role: "user" }, { role: "assistant" }],
+  });
 });
