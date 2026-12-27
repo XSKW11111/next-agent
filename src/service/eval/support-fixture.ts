@@ -1,3 +1,4 @@
+import type { EarlyRisersCodeRecord } from "../business/promotion/claim-early-risers";
 import { z } from "zod";
 import { orderNumberSchema } from "../../domain/order";
 import { sessionSchema, type UnmatchedOrderStreak } from "../../domain/session";
@@ -21,6 +22,7 @@ export function supportFixture(context: LiveAskContext, sessionId: string) {
   });
   const outside = context.id === "early-risers-outside" || context.variant === "outside";
   const now = new Date(outside ? "2026-10-01T11:00:00Z" : "2026-10-01T09:00:00Z");
+  const issued = new Map<string, EarlyRisersCodeRecord>();
   const proposals = new Map<string, Proposal>();
   let streak: UnmatchedOrderStreak = 0;
   const catalog = debugOrderCatalog(context.id === "order-outage" ? "order-outage" : "email-orders");
@@ -80,10 +82,14 @@ export function supportFixture(context: LiveAskContext, sessionId: string) {
         promotion: {
           session,
           now,
-          issueCode: () => "EARLY-ABCD1234",
           store: {
-            async insertOrReuse(_, create) {
-              return create();
+            async insertOrReuse(key, create) {
+              const identity = JSON.stringify([key.sessionId, key.validOn, key.timezone, key.email]);
+              const saved = issued.get(identity);
+              if (saved) return saved;
+              const record = create();
+              issued.set(identity, record);
+              return record;
             },
           },
         },

@@ -84,3 +84,19 @@ it("hides invented tool names and excludes interrupted billing totals", () => {
   expect(JSON.stringify(trace)).not.toContain(call.name);
   expect(trace).toMatchObject({ costUsd: null, tokens: null });
 });
+it("counts repeated read dispatches but excludes rejected duplicate IDs", () => {
+  const rejected = decision.operations.map((row) => ({
+    ...row,
+    attempts: 0,
+    call: { ...row.call, id: "bad" },
+    result: '{"error":"duplicate tool call ID"}',
+  }));
+  const failed = {
+    ...decision,
+    message: { ...decision.message, toolCalls: rejected.map((row) => row.call) },
+    operations: rejected,
+  };
+  expect(inspectTurn(runSchema.parse({ journal: [failed] })).duplicateActions).toBe(0);
+  const retried = { ...decision, operations: decision.operations.map((row) => ({ ...row, attempts: 2 })) };
+  expect(inspectTurn(runSchema.parse({ journal: [retried] })).duplicateActions).toBe(3);
+});

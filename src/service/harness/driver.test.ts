@@ -202,6 +202,9 @@ describe.skipIf(!connectionString)("step recovery", () => {
     expect(ids).toHaveLength(3);
     expect(ids[0]).not.toEqual(ids[1]);
     expect(ids[1]).toEqual(ids[2]);
+    const saved = await pool.query("select state from agent_turns where id=$1", [turnId]);
+    const state = runSchema.parse(z.object({ state: z.unknown() }).parse(saved.rows[0]).state);
+    expect(state.journal[0]?.operations.map((entry) => entry.attempts)).toEqual([1, 2]);
     expect((await events(pool, owner, sessionId, 0))?.filter((e) => e.kind === "completed")).toHaveLength(1);
   });
   it("aborts an in-flight decision on steering and omits outdated dispatch", async () => {

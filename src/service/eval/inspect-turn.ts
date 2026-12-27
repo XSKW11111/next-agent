@@ -43,8 +43,8 @@ export function inspectTurn(state: RunState) {
         call.name === operation.call.name &&
         call.arguments === operation.call.arguments;
       const key = JSON.stringify([batch.inputSeq, operation.call.name, operation.call.arguments]);
-      if (operation.attempts > 0 || (operation.status === "done" && !batch.superseded)) {
-        if (seen.has(key)) duplicateActions++;
+      if (operation.attempts > 0) {
+        duplicateActions += operation.attempts - (seen.has(key) ? 0 : 1);
         seen.add(key);
       }
       return {

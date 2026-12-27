@@ -86,6 +86,7 @@ async function dispatch(
     return reject("wait must be an isolated decision");
   if (call.name === "update_plan") {
     if (batch.operations.length !== 1) return reject("plan change must be an isolated decision");
+    operation.attempts++;
     return { text: JSON.stringify(applyPlan(state, args)), evidenceRefs: [] };
   }
   const authorized: Operation = {
@@ -94,6 +95,7 @@ async function dispatch(
     status: operation.status === "started" ? "started" : "pending",
   };
   const receipt = await runtime.extension?.intercept(db, lease, state, authorized);
+  if (receipt) operation.attempts++;
   if (receipt && !persistable(receipt)) return reject("invalid receipt");
   return receipt;
 }
