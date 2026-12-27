@@ -75,4 +75,12 @@ async function work() {
   }
 }
 
-await work().finally(stopAgentPool);
+// Each loop claims a different ready turn. The family transaction still
+// serializes state changes, while two provider requests can overlap. Additional
+// ready assignments stay durable and are eligible for the next free worker.
+try {
+  await Promise.all([work(), work()]);
+} finally {
+  controller.abort();
+  await stopAgentPool();
+}
