@@ -32,6 +32,11 @@ const identifierGuidance =
 
 function planIssue(issue: z.core.$ZodIssue) {
   const field = z.core.toDotPath(issue.path) || "arguments";
+  if (field === "stages" && issue.code === "invalid_type")
+    return {
+      field,
+      message: "Retry update_plan alone. Pass stages as an array of objects. Serialized JSON strings are rejected. No plan change was applied.",
+    };
   if (issue.code === "invalid_format" && issue.format === "regex")
     return {
       field,

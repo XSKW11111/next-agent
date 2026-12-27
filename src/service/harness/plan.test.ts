@@ -16,6 +16,19 @@ it("explains how to recover from a previous turn's revision without accepting it
   expect(applyPlan(state, args)).toMatchObject({ accepted: true, plan: { revision: 1 } });
 });
 
+it("explains stringified stages without accepting or reflecting malformed JSON", () => {
+  const state = runSchema.parse({});
+  const invalid = JSON.stringify(args.stages) + "}";
+  const result = applyPlan(state, { ...args, stages: invalid });
+  expect(result).toMatchObject({
+    error: "invalid plan arguments",
+    issues: [{ field: "stages", message: expect.stringContaining("array of objects") }],
+  });
+  expect(result).not.toHaveProperty("expectedArguments");
+  expect(JSON.stringify(result)).not.toContain("Compare A");
+  expect(state.plan).toBeUndefined();
+});
+
 it("distinguishes stage identifiers from citations and reports each invalid field without changing the plan", () => {
   const state = runSchema.parse({});
   const stages = [

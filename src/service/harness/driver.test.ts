@@ -169,6 +169,7 @@ describe.skipIf(!connectionString)("step recovery", () => {
           dependsOn: ["assign-B"], freshReviewer: true, criteria: ["source"] }],
       }) }]),
       reply("", [{ id: "early", name: "send_message", arguments: JSON.stringify({ childId }) }]),
+      reply("", [{ id: "read", name: "read_document", arguments: JSON.stringify({ document: "B" }) }]),
       reply("Stop here"),
     ];
     await drain({ ...review, async decide(request) {
@@ -185,6 +186,10 @@ describe.skipIf(!connectionString)("step recovery", () => {
     expect(result).toMatchObject({ error: expect.stringContaining("update_plan"), expectedArguments: {
       action: "create", stages: [{ id: "B", document: "B", assignee: "reviewer", dependsOn: [] }],
     } });
+    expect(JSON.parse(requests[3]?.messages.at(-1)?.content ?? "{}")).toMatchObject({
+      error: expect.stringContaining("update_plan"), expectedArguments: result.expectedArguments,
+    });
+    expect(requests[3]?.tools.map((tool) => tool.name)).not.toContain("send_message");
     expect(result.expectedArguments.stages[0]).not.toHaveProperty("freshReviewer");
     expect(requests[0]?.messages[0]?.content).toContain(JSON.stringify(result.expectedArguments));
     expect(applyPlan(runSchema.parse({}), result.expectedArguments)).toHaveProperty("accepted", true);
@@ -224,13 +229,17 @@ describe.skipIf(!connectionString)("step recovery", () => {
     const attempt = (childId: string) => ({
       id: "early", name: "send_message", arguments: JSON.stringify({ childId }),
     });
+    const read = { id: "read", name: "read_document", arguments: JSON.stringify({ document: "B" }) };
     const both = await prepare();
+    expect(both.explainUnavailable?.(read)).toContain("expectedArguments");
     expect(both.explainUnavailable?.(attempt(latest))).toContain("expectedArguments");
     expect(both.explainUnavailable?.(attempt(earlier))).not.toContain("expectedArguments");
     await transaction(pool, (db) => retire(db, sessionId, latest));
     const closed = await prepare();
     expect(closed.instructions).not.toContain("Example update_plan arguments for a repeat review of B");
     expect(closed.instructions).toContain("cited reviewer for B is unavailable");
+    expect(closed.explainUnavailable?.(read)).toContain("unavailable");
+    expect(closed.explainUnavailable?.(read)).not.toContain("expectedArguments");
     for (const childId of [earlier, latest]) {
       const denial = closed.explainUnavailable?.(attempt(childId));
       expect(denial).toContain("unavailable");

@@ -118,7 +118,10 @@ function reviewWork(
     })),
   ];
   const pending = assigned.filter((request) => !request.outcome);
-  return { fresh, targets, readable, readyActions, pending, unavailableSources };
+  const reusable = agents.filter((agent) => agent.priorReview && canRecontact(state, agent));
+  const returning = reusable.filter((agent) => agent.phase !== "active");
+  const reviewedDocuments = new Set(returning.map((agent) => agent.document));
+  return { fresh, targets, readable, readyActions, pending, unavailableSources, reusable, returning, reviewedDocuments };
 }
 
 function unavailableReviewer(document: string) {
@@ -163,8 +166,19 @@ function prerequisiteFeedback(state: RunState, document: string) {
   });
 }
 
-function readRefusal(state: RunState, input: unknown, readyActions: ReturnType<typeof reviewWork>["readyActions"]) {
+function readRefusal(state: RunState, input: unknown, work: ReturnType<typeof reviewWork>) {
+  const { readyActions, reviewedDocuments, unavailableSources } = work;
   const parsed = read.safeParse(input);
+  if (parsed.success && !state.plan) {
+    const { document } = parsed.data;
+    if (unavailableSources.some((source) => source.document === document))
+      return JSON.stringify({ error: unavailableReviewer(document) });
+    if (reviewedDocuments.has(document))
+      return JSON.stringify({
+        error: "No plan exists. Direct read blocked. To recheck with the same reviewer, call update_plan alone with these arguments. After acceptance use send_message.",
+        expectedArguments: followUpPlan(document),
+      });
+  }
   const correction = parsed.success && prerequisiteFeedback(state, parsed.data.document);
   if (correction) return correction;
   if (readyActions.length) return delegationRequired(readyActions);
@@ -180,7 +194,8 @@ export const children: Extension = {
     if (lease.root_id !== lease.session_id) return childScope(db, lease);
     const agents = await directory(db, lease);
     const requests = await activity(db, lease);
-    const { fresh, targets, readable, readyActions, pending, unavailableSources } = reviewWork(state, requests, agents);
+    const work = reviewWork(state, requests, agents);
+    const { fresh, targets, readable, readyActions, pending, unavailableSources, reusable, returning, reviewedDocuments } = work;
     const scoped = state.plan?.stages.some((stage) => stage.document) || readable.length < documentId.options.length;
     const tools = scoped ? [] : [...documents.tools];
     if (scoped && readable.length) {
@@ -218,15 +233,12 @@ export const children: Extension = {
     const resolutions = reviewCompletions(state);
     const references = state.plan ? citedRecords(state) : new Set(state.previousCitations);
     const facts = sourceFacts(references);
-    const reusable = agents.filter((agent) => agent.priorReview && canRecontact(state, agent));
-    const returning = reusable.filter((agent) => agent.phase !== "active");
-    const reviewedDocuments = new Set(returning.map((agent) => agent.document));
     if (agents.length) tools.push(closeTool);
     return {
       tools,
       explainUnavailable(call) {
         const input = parseArguments(call.arguments);
-        if (call.name === "read_document") return readRefusal(state, input, readyActions);
+        if (call.name === "read_document") return readRefusal(state, input, work);
         if (call.name !== "send_message") return;
         const target = reviewerTarget.safeParse(input);
         if (!target.success) return;
@@ -311,9 +323,9 @@ export const children: Extension = {
           evidenceRefs: [],
         };
       const parsed = read.safeParse(input);
-      const { readable, readyActions } = reviewWork(state, await activity(db, lease), await directory(db, lease));
-      if (!parsed.success || !readable.includes(parsed.data.document)) {
-        const explanation = readRefusal(state, input, readyActions);
+      const work = reviewWork(state, await activity(db, lease), await directory(db, lease));
+      if (!parsed.success || !work.readable.includes(parsed.data.document)) {
+        const explanation = readRefusal(state, input, work);
         return explanation ? { text: explanation, evidenceRefs: [] } : unavailable;
       }
     }
