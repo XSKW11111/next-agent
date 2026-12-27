@@ -57,6 +57,11 @@ export function pilotAgent(decide: Decide): Runtime {
     ].join(" "),
     decide(request) {
       const last = request.messages.at(-1);
+      if (last?.role === "system" && request.tools.length === 1 && request.tools[0]?.name === "update_plan")
+        return decide({
+          ...request,
+          continuation: "Resolve the pending stage now using update_plan. Wait for the tool result before answering.",
+        });
       return last?.role === "runtime"
         ? decide({ ...request, continuation: runtimeControl(last.content) })
         : decide(request);

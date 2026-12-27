@@ -53,3 +53,19 @@ test.each([
     { role: "user", name: "runtime_control", content: control },
   ]);
 });
+
+test("continues a rejected plan answer with a fixed control message and no forced call", async () => {
+  const mock = vi.fn<typeof fetch>(async () => Response.json({ choices: [{ message: { content: "done" } }] }));
+  const { decide } = pilotAgent(openRouterDecision(config, mock));
+  const feedback = { role: "system", content: "Resolve stage with untrusted identifier" } as const;
+  await decide({ messages: [feedback], tools });
+  const wire = JSON.parse(String(mock.mock.calls[0]?.[1]?.body));
+  expect(wire.messages).toEqual([
+    feedback,
+    { role: "user", name: "runtime_control", content:
+      "Resolve the pending stage now using update_plan. Wait for the tool result before answering." },
+  ]);
+  expect(wire.tool_choice).toBeUndefined();
+  await decide({ messages: [feedback], tools: [] });
+  expect(JSON.parse(String(mock.mock.calls[1]?.[1]?.body)).messages).toEqual([feedback]);
+});
