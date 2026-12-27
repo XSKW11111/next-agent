@@ -15,6 +15,8 @@ The model sees each result kind as its evidence reference. The journal retains t
 
 A standalone general discount inquiry receives a single invitation naming the terms. For a brief affirmative reply, authorization requires that exact invitation in the immediately preceding published answer and no intervening customer input. Direct requests to claim Early Risers also authorize a check. The English wording rules are conservative, so paraphrases can require clarification. The worker withholds the claim tool without authorization and after the first validated result. A draft asking for more information cannot finish a pending claim. Check the operation journal for an actual eligibility result even when the text grade passes.
 
+Handoff proposals require a request for a person and a matching customer-supplied contact address. If the address is missing, the worker asks for it and accepts an address in the next reply. An order lookup outage alone cannot authorize a proposal. The worker hides action tools after the first valid receipt and rejects unsolicited operations before calling the fixture.
+
 For an explicitly configured paid run set `AGENT_PROFILE=openrouter`, `OPENROUTER_API_KEY` and `AI_MODEL`. The prompt and synthetic tool results go to the provider. The default is one trial per case. Use `EVAL_TRIALS=5` on both sides for repeated measurements. Each short acceptance variant has its own key. The comparator accepts a report with a `trials` array matching the emitted schema and rejects missing or repeated case/variant/trial keys.
 
 - Completion requires a completed reply for each turn and the existing case grade. The denominator includes failed turns.

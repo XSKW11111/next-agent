@@ -9,7 +9,8 @@ import { supportSystemPrompt } from "../agent/prompts/system";
 import type { Decide, ModelTool } from "../harness/contracts";
 import type { Runtime } from "../harness/extension";
 import type { RunState } from "../harness/state";
-import { invitation, promotionInstructions, promotionIntent } from "./support-promotion";
+import { contactQuestion, invitation, promotionInstructions, supportIntent } from "./support-intent";
+import { outageSentence } from "../answer/finalize-support-answer";
 import type { supportFixture } from "./support-fixture";
 
 function tool(name: string, description: string, schema: z.ZodType): ModelTool {
@@ -17,6 +18,7 @@ function tool(name: string, description: string, schema: z.ZodType): ModelTool {
 }
 const order_number = z.string().optional();
 const claimArgs = z.strictObject({ request: z.string().trim().min(1) });
+const handoffArgs = z.strictObject({ contact_email: z.string(), reason: z.string(), order_number });
 const tools = [
   tool(
     "lookup_order",
@@ -40,7 +42,7 @@ const tools = [
   tool(
     "capture_handoff",
     "Propose a handoff for review.",
-    z.strictObject({ contact_email: z.string(), reason: z.string(), order_number }),
+    handoffArgs,
   ),
 ];
 
@@ -58,27 +60,25 @@ function replyInstructions(payload: SupportReceipt) {
   return "No Early Risers code was issued. Explain that the current local time is outside the returned window. Copy the window exactly.";
 }
 
+function isAction(name: string) {
+  return name === "claim_early_risers" || name === "capture_handoff";
+}
+
 function supportResults(state: RunState) {
   const payloads: SupportReceipt[] = [];
   const missing = new Set<string>();
-  const user =
-    state.history
-      .slice(state.turnStart)
-      .filter((message) => message.role === "user")
-      .at(-1)?.content ?? "";
+  const { user, promotion, handoff } = supportIntent(state);
   if (/\borders?\b/i.test(user) && /@/.test(user)) missing.add("lookup_order");
-  const intent = promotionIntent(state);
-  const requested = intent === "request" || intent === "accept";
-  let rejectedClaim = false;
-  if (requested) missing.add("claim_early_risers");
-  if (/\bperson\b/i.test(user) && /@/.test(user)) missing.add("capture_handoff");
+  if (promotion === "request" || promotion === "accept") missing.add("claim_early_risers");
+  if (handoff?.kind === "requested") missing.add("capture_handoff");
+  let rejectedAction = false;
   for (const batch of state.journal) {
     if (batch.goalVersion !== state.goalVersion || batch.superseded) continue;
     for (const operation of batch.operations) {
       if (!tools.some((tool) => tool.name === operation.call.name)) continue;
-      // A pending or rejected duplicate cannot reopen a fulfilled claim.
-      if (operation.call.name === "claim_early_risers" && !missing.has(operation.call.name)) {
-        rejectedClaim = !requested;
+      // Neither an unsolicited action nor a rejected duplicate creates a new obligation.
+      if (isAction(operation.call.name) && !missing.has(operation.call.name)) {
+        rejectedAction = true;
         continue;
       }
       if (operation.result === undefined) {
@@ -92,7 +92,7 @@ function supportResults(state: RunState) {
       } else missing.add(operation.call.name);
     }
   }
-  return { missing: [...missing], payloads, intent, rejectedClaim } as const;
+  return { missing: [...missing], payloads, promotion, handoff, rejectedAction } as const;
 }
 
 export function supportRuntime(decide: Decide, execute: ReturnType<typeof supportFixture>): Runtime {
@@ -104,33 +104,42 @@ export function supportRuntime(decide: Decide, execute: ReturnType<typeof suppor
         "The server does not append its own order, product, promotion, or handoff sentences.",
         "The server publishes verified action receipts for promotion claims and handoffs, including accompanying reads.",
       )
-      .replace("leave the draft empty", "reply with the outage sentence") +
-      " Early Risers uses this session. Never ask for an email to claim it. A short affirmative reply accepts only an immediate, unambiguous invitation to claim.",
+      .replace("leave the draft empty", "reply with the outage sentence"),
     async read() {
       throw Error("Unscoped support read");
     },
     extension: {
       async prepare(_, _lease, state) {
-        const { intent, missing, payloads } = supportResults(state);
-        const pending = missing.includes("claim_early_risers");
-        const guidance = !pending && (intent === "request" || intent === "accept")
-          ? "The promotion check has returned. Explain its result without calling it again."
-          : promotionInstructions(intent);
+        const { promotion, missing, payloads, handoff } = supportResults(state);
+        const guidance: string[] = payloads.map(replyInstructions);
+        if (!missing.includes("claim_early_risers") && (promotion === "request" || promotion === "accept"))
+          guidance.push("The promotion check has returned. Explain its result without calling it again.");
+        else guidance.push(promotionInstructions(promotion));
+        if (handoff?.kind === "needs-contact") guidance.push(contactQuestion);
+        if (payloads.length && !missing.length && payloads.every((result) => result.kind === "service_unavailable"))
+          guidance.push("Return only this outage message now: " + outageSentence);
         return {
-          tools: tools.filter((tool) => tool.name !== "claim_early_risers" || pending),
-          instructions: [guidance, ...payloads.map(replyInstructions)].filter(Boolean).join("\n"),
+          tools: tools.filter((tool) => !isAction(tool.name) || missing.includes(tool.name)),
+          instructions: guidance.filter(Boolean).join("\n"),
         };
       },
       async intercept(_, lease, state, { call, operationId }) {
         // These fixture tools use only in-process stores. Complete inside the fenced
         // dispatch transaction to keep simulated effects out of the read retry path.
         let args: unknown = JSON.parse(call.arguments);
-        if (call.name === "claim_early_risers") {
-          if (!supportResults(state).missing.includes(call.name))
-            return { text: JSON.stringify({ error: "No pending promotion request" }), evidenceRefs: [] };
-          args = sessionClaim(args);
-          if (!args)
-            return { text: JSON.stringify({ error: "Supply the customer request" }), evidenceRefs: [] };
+        if (isAction(call.name)) {
+          const { missing, handoff } = supportResults(state);
+          if (!missing.includes(call.name))
+            return { text: JSON.stringify({ error: "No pending customer request" }), evidenceRefs: [] };
+          if (call.name === "capture_handoff") {
+            const parsed = handoffArgs.safeParse(args);
+            if (handoff?.kind !== "requested" || parsed.data?.contact_email.toLowerCase() !== handoff.contact)
+              return { text: JSON.stringify({ error: "Use the supplied contact email" }), evidenceRefs: [] };
+          } else {
+            args = sessionClaim(args);
+            if (!args)
+              return { text: JSON.stringify({ error: "Supply the customer request" }), evidenceRefs: [] };
+          }
         }
         const result = await execute(call.name, args, lease.id, operationId);
         const receipt = parseSupportReceipt(call.name, result);
@@ -141,7 +150,7 @@ export function supportRuntime(decide: Decide, execute: ReturnType<typeof suppor
       },
       async finish(_, _lease, state, effect) {
         if (effect.kind !== "finish") return effect;
-        const { intent, missing, payloads, rejectedClaim } = supportResults(state);
+        const { promotion, handoff, missing, payloads, rejectedAction } = supportResults(state);
         if (missing.length) {
           state.history.push({
             role: "system",
@@ -149,11 +158,12 @@ export function supportRuntime(decide: Decide, execute: ReturnType<typeof suppor
           });
           return { kind: "yield" };
         }
-        if (!payloads.length && intent === "explain") return { kind: "finish", text: invitation };
-        if (intent === "decline" || rejectedClaim)
+        if (!payloads.length && handoff?.kind === "needs-contact") return { kind: "finish", text: contactQuestion };
+        if (!payloads.length && promotion === "explain") return { kind: "finish", text: invitation };
+        if (promotion === "decline" || rejectedAction)
           return {
             kind: "finish",
-            text: payloads.length ? publishSupportReceipts(payloads) : "No promotion was claimed.",
+            text: payloads.length ? publishSupportReceipts(payloads) : "No action was taken.",
           };
         return { kind: "finish", text: publishSupportAnswer(effect.text, payloads) };
       },

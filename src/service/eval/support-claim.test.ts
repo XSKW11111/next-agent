@@ -20,10 +20,20 @@ const claim = () => reply("", [{
   arguments: JSON.stringify({ request: "claim", email: "invented@example.com" }),
 }]);
 
-async function conversation(decide: Decide, variant: ShortAcceptVariant = "inside") {
+const handoff = (contact_email = "person@example.com") =>
+  reply("", [{
+    id: crypto.randomUUID(),
+    name: "capture_handoff",
+    arguments: JSON.stringify({ contact_email, reason: "Order lookup unavailable" }),
+  }]);
+
+async function conversation(decide: Decide, variant: ShortAcceptVariant | "outage" = "inside") {
   const sessionId = crypto.randomUUID();
   await createSession(pool, sessionId, owner);
-  const execute = vi.fn(supportFixture({ id: "early-risers-short-accept", turns: [], variant }, sessionId));
+  const execute = vi.fn(supportFixture(
+    variant === "outage" ? { id: "order-outage", turns: [] } : { id: "early-risers-short-accept", turns: [], variant },
+    sessionId,
+  ));
   const runtime = supportRuntime(decide, execute);
   async function ask(text: string) {
     const receipt = await admit(pool, owner, { sessionId, requestId: crypto.randomUUID(), lane: "next-turn", text });
@@ -82,6 +92,10 @@ describe.skipIf(!connectionString)("session promotion consent", () => {
   });
 
   it.each([
+    ["Claim Early Risers? No, thanks.", false],
+    ["Claim Early Risers. Actually, no.", false],
+    ["Claim Early Risers. Nevermind.", false],
+    ["Claim Early Risers?", false],
     ["No thanks", false],
     ["yes, but don't claim anything", false],
     ["How do I claim Early Risers?", false],
@@ -154,5 +168,61 @@ describe.skipIf(!connectionString)("session promotion consent", () => {
     expect(answer).toMatch(/Your Early Risers code is EARLY-/);
     expect(answer).toContain("Summit Pro X Skis");
     expect(execute.mock.calls.map(([name]) => name)).toEqual(["claim_early_risers", "search_products"]);
+  });
+
+  it("keeps handoffs and promotion restrictions out of an order outage", async () => {
+    const requests: ModelRequest[] = [];
+    const { ask, execute } = await conversation(async (request) => {
+      requests.push(request);
+      if (requests.length === 1)
+        return reply("", [{
+          id: "lookup",
+          name: "lookup_order",
+          arguments: JSON.stringify({ email: "person@example.com", order_number: "#W002" }),
+        }]);
+      if (requests.length <= 3) return handoff();
+      return reply("I opened a case for you.");
+    }, "outage");
+    expect(await ask("My email is person@example.com. Where is order #W002?")).toBe(
+      "That service is temporarily unavailable.",
+    );
+    expect(requests).toHaveLength(4);
+    for (const request of requests) {
+      expect(request.tools.map((tool) => tool.name)).not.toContain("capture_handoff");
+      expect(request.messages[0]?.content).not.toContain("no authorization to claim a promotion");
+    }
+    expect(execute.mock.calls.map(([name]) => name)).toEqual(["lookup_order"]);
+  });
+
+  it("requests a contact for a person and accepts only the supplied address for a single proposal", async () => {
+    const requests: ModelRequest[] = [];
+    const { ask, execute } = await conversation(async (request) => {
+      requests.push(request);
+      if (requests.length === 1) return reply("Which email can we use?");
+      if (requests.length === 2) return handoff("invented@example.com");
+      if (requests.length <= 4) return handoff();
+      return reply("Your case is open.");
+    });
+    expect(await ask("I need to speak with a human about my shipment.")).toMatch(/email/i);
+    expect(await ask("Contact me at person@example.com.")).toContain("Choose Confirm");
+    expect(requests.map((request) => request.tools.some((tool) => tool.name === "capture_handoff")))
+      .toEqual([false, true, true, false, false]);
+    expect(execute).toHaveBeenCalledExactlyOnceWith(
+      "capture_handoff", { contact_email: "person@example.com", reason: "Order lookup unavailable" },
+      expect.any(String), expect.any(String),
+    );
+  });
+
+  it.each([
+    "Don't contact a person. My email is buyer@example.com.",
+    "I want a person. Actually, no. My email is buyer@example.com.",
+    "That person wrote to buyer@example.com.",
+    "A person wrote to buyer@example.com.",
+  ])("does not propose an unsolicited handoff for %s", async (text) => {
+    const { ask, execute } = await conversation(async ({ messages }) =>
+      messages.at(-1)?.role === "user" ? handoff("buyer@example.com") : reply("I submitted the handoff."),
+    );
+    expect(await ask(text)).not.toMatch(/Choose Confirm|submitted/);
+    expect(execute).not.toHaveBeenCalled();
   });
 });
