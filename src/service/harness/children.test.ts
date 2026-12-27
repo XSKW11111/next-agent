@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
 import { z } from "zod";
 import { beforeAll, afterAll, describe, expect, it } from "vitest";
-import { admit, createSession, claim, transition, transaction } from "./store";
+import { admit, replay, createSession, claim, transition, transaction } from "./store";
 import { children } from "./children";
 import { closeSession } from "./child-directory";
 import { runStep, type Runtime } from "./driver";
@@ -94,6 +94,15 @@ describe.skipIf(!connectionString)("session family", () => {
       (await pool.query("select outcome from agent_requests where parent_turn=$1", [lease.id])).rows,
     ).toEqual([{ outcome: "cancelled" }]);
     expect(await closeSession(pool, owner, sessionId)).toBe(true);
+    expect(await replay(pool, owner, sessionId, 0)).toMatchObject({
+      closed: true,
+      events: [
+        expect.objectContaining({ kind: "input" }),
+        expect.objectContaining({ kind: "progress" }),
+        expect.objectContaining({ kind: "input" }),
+        expect.objectContaining({ kind: "failed" }),
+      ],
+    });
     expect(await closeSession(pool, owner, sessionId)).toBe(true);
     expect(
       (await pool.query("select from agent_sessions where root_id=$1 and not closed", [sessionId])).rowCount,

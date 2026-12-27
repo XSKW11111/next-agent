@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { agentPool } from "@/infra/agent-pool";
 import { closeSession } from "@/service/harness/child-directory";
-import { admit, events } from "@/service/harness/store";
+import { admit, replay } from "@/service/harness/store";
 import { ownerHash } from "../../../session-ownership";
 
 const message = z.strictObject({
@@ -62,7 +62,7 @@ export async function GET(request: Request, context: Context) {
   const cursor = new URL(request.url).searchParams.get("after") ?? "0";
   const after = z.string().regex(/^\d+$/).transform(Number).pipe(z.int().nonnegative()).safeParse(cursor);
   if (!after.success) return invalid();
-  const batch = await events(agentPool(), owner, id, after.data);
+  const batch = await replay(agentPool(), owner, id, after.data);
   if (batch === undefined) return missing();
   if (request.headers.get("accept") === "text/event-stream") {
     let position = after.data;
@@ -71,17 +71,23 @@ export async function GET(request: Request, context: Context) {
     const encoder = new TextEncoder();
     const stream = new ReadableStream<Uint8Array>({
       async pull(controller) {
-        const current = first ? batch : await events(agentPool(), owner, id, position);
+        const current = first ? batch : await replay(agentPool(), owner, id, position);
         first = false;
         if (stopped || request.signal.aborted || !current) {
           if (!stopped) controller.close();
           return;
         }
-        position = current.at(-1)?.seq ?? position;
+        position = current.events.at(-1)?.seq ?? position;
         controller.enqueue(
-          encoder.encode(`id: ${position}\ndata: ${JSON.stringify({ events: current })}\n\n`),
+          encoder.encode(
+            `id: ${position}\ndata: ${JSON.stringify(current.closed ? current : { events: current.events })}\n\n`,
+          ),
         );
-        if (current.length < 200) await new Promise((resolve) => setTimeout(resolve, 750));
+        if (current.closed) {
+          controller.close();
+          return;
+        }
+        if (current.events.length < 200) await new Promise((resolve) => setTimeout(resolve, 750));
       },
       cancel() {
         stopped = true;
@@ -95,7 +101,7 @@ export async function GET(request: Request, context: Context) {
       },
     });
   }
-  return Response.json({ events: batch }, { headers: { "cache-control": "private, no-store" } });
+  return Response.json(batch, { headers: { "cache-control": "private, no-store" } });
 }
 
 export async function DELETE(request: Request, context: Context) {

@@ -209,6 +209,12 @@ export async function closeSession(pool: Pool, owner: string, sessionId: string)
     const root = await lockFamily(db, sessionId);
     if (!root || root.id !== sessionId || root.owner_hash !== owner) return false;
     if (root.closed) return true;
+    const active = await db.query(
+      "select id from agent_turns where session_id=$1 and status in ('ready','running','waiting')",
+      [sessionId],
+    );
+    const turn = z.object({ id: z.uuid() }).optional().parse(active.rows[0]);
+    if (turn) await publish(db, sessionId, turn.id, "failed", "Session closed.");
     await db.query("update agent_sessions set closed=true where root_id=$1", [sessionId]);
     await db.query(
       "update agent_requests set outcome='cancelled',summary='Session closed' where root_id=$1 and outcome is null",

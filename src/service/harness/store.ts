@@ -41,14 +41,21 @@ const publicEvent = z.object({
 });
 
 export async function events(pool: Pool, owner: string, sessionId: string, after: number) {
+  return (await replay(pool, owner, sessionId, after))?.events;
+}
+
+export async function replay(pool: Pool, owner: string, sessionId: string, after: number) {
   const result = await pool.query(
-    `select e.turn_id as "turnId", e.seq,e.kind,e.text from agent_sessions s
+    `select s.closed,e.turn_id as "turnId", e.seq,e.kind,e.text from agent_sessions s
       left join agent_events e on e.session_id=s.id and e.seq>$3
-      where s.id=$1 and s.root_id=s.id and s.owner_hash=$2 order by e.seq limit 200`,
+      where s.id=$1 and s.root_id=s.id and s.owner_hash=$2 order by e.seq limit 201`,
     [sessionId, owner, after],
   );
   if (!result.rowCount) return undefined;
-  return z.array(publicEvent).parse(result.rows.filter((row) => row.seq !== null));
+  // Only the final page is terminal. A closed family can still have a long transcript.
+  const closed = z.object({ closed: z.boolean() }).parse(result.rows[0]).closed && result.rows.length <= 200;
+  const batch = z.array(publicEvent).parse(result.rows.slice(0, 200).filter((row) => row.seq !== null));
+  return { events: batch, closed };
 }
 
 export async function publish(

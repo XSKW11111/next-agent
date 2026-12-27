@@ -1,11 +1,11 @@
 import { expect, test, vi } from "vitest";
 import { DELETE, GET, POST } from "./sessions/[id]/messages/route";
-import { admit, events } from "@/service/harness/store";
+import { admit, replay } from "@/service/harness/store";
 
 import { closeSession } from "@/service/harness/child-directory";
 vi.mock("@/service/harness/child-directory", () => ({ closeSession: vi.fn() }));
 vi.mock("@/infra/agent-pool", () => ({ agentPool: () => ({}) }));
-vi.mock("@/service/harness/store", () => ({ admit: vi.fn(), events: vi.fn() }));
+vi.mock("@/service/harness/store", () => ({ admit: vi.fn(), replay: vi.fn() }));
 
 const id = "11111111-1111-4111-8111-111111111111";
 const turnId = "22222222-2222-4222-8222-222222222222";
@@ -22,7 +22,7 @@ test("the browser cannot supply ownership or read without the session cookie", a
   });
   expect((await POST(request, context)).status).toBe(400);
   expect(admit).not.toHaveBeenCalled();
-  expect(events).not.toHaveBeenCalled();
+  expect(replay).not.toHaveBeenCalled();
 });
 
 test("acceptance returns without waiting for a model response", async () => {
@@ -44,13 +44,16 @@ test("acceptance returns without waiting for a model response", async () => {
 });
 
 test("replay checks the owner before returning public events", async () => {
-  vi.mocked(events).mockResolvedValueOnce(undefined);
+  vi.mocked(replay).mockResolvedValueOnce(undefined);
   expect((await GET(new Request(url + "?after=4", { headers: { cookie } }), context)).status).toBe(404);
-  expect(events).toHaveBeenCalledWith({}, expect.any(String), id, 4);
+  expect(replay).toHaveBeenCalledWith({}, expect.any(String), id, 4);
 });
 
 test("streams authorized progress from the requested cursor and releases on disconnect", async () => {
-  vi.mocked(events).mockResolvedValueOnce([{ turnId, seq: 5, kind: "progress", text: "Reviewing" }]);
+  vi.mocked(replay).mockResolvedValueOnce({
+    events: [{ turnId, seq: 5, kind: "progress", text: "Reviewing" }],
+    closed: false,
+  });
   const request = new Request(url + "?after=4", { headers: { cookie, accept: "text/event-stream" } });
   const response = await GET(request, context);
   expect(response.headers.get("content-type")).toBe("text/event-stream");
@@ -78,4 +81,10 @@ test.each(["hello\u0000", "hello\ud800"])("invalid database text fails before ad
     body: JSON.stringify({ turnId, text }),
   });
   expect((await POST(request, context)).status).toBe(400);
+});
+
+test("a closed session ends the event stream and signals clients to stop resubscribing", async () => {
+  vi.mocked(replay).mockResolvedValueOnce({ events: [], closed: true });
+  const response = await GET(new Request(url, { headers: { cookie, accept: "text/event-stream" } }), context);
+  expect(await response.text()).toContain('data: {"events":[],"closed":true}');
 });
