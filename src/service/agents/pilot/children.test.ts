@@ -2,14 +2,14 @@ import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
 import { z } from "zod";
 import { beforeAll, afterAll, describe, expect, it } from "vitest";
-import { admit, replay, createSession, claim, transition, transaction } from "./store";
+import { admit, replay, createSession, claim, transition, transaction } from "../../harness/store";
 import { children } from "./children";
-import type { ModelRequest } from "./contracts";
-import { context, drainInputs } from "./context";
-import { closeSession } from "./child-directory";
-import { runStep, type Runtime } from "./driver";
+import type { ModelRequest } from "../../harness/contracts";
+import { context, drainInputs } from "../../harness/context";
+import { closeSession } from "../../harness/child-directory";
+import { runStep, type Runtime } from "../../harness/driver";
 import { comparisonOrder, documents } from "./documents";
-import { recordedReview, comparePrompt, replacePrompt, summaryPrompt, verifyPrompt } from "./recorded-review";
+import { recordedChildren, recordedReview, comparePrompt, replacePrompt, summaryPrompt, verifyPrompt } from "./recorded-review";
 import { applyPlan } from "./plan";
 import { runSchema } from "./state";
 
@@ -122,6 +122,14 @@ describe.skipIf(!connectionString)("session family", () => {
     });
     first.status = "completed";
     expect(await offered()).toMatchObject({ properties: { stageId: { enum: ["dependent"] } } });
+    const dependent = state.plan.stages[1];
+    if (!dependent) throw Error("missing dependent stage");
+    dependent.status = "completed";
+    dependent.citations = ["A#1"];
+    const completed = await scope();
+    expect(completed.instructions).toContain("All stages are complete");
+    expect(completed.explainUnavailable?.({ id: "again", name: "send_message", arguments: "{}" }))
+      .toContain("Do not send another review request");
     state.goalVersion++;
     expect((await scope()).tools.map((entry) => entry.name)).not.toContain("read_document");
     await closeSession(pool, owner, sessionId);
@@ -523,7 +531,7 @@ describe.skipIf(!connectionString)("session family", () => {
       action: "complete", revision: 1, stageId: "review", evidence: ["delegate"],
     })).toHaveProperty("accepted", true);
     const finish = (text: string) =>
-      transaction(pool, (db) => children.finish(db, lease, state, { kind: "finish", text }));
+      transaction(pool, (db) => recordedChildren.finish(db, lease, state, { kind: "finish", text }));
     expect(await finish("Reviewed")).toEqual({ kind: "finish", text: "Reviewed (B §1)" });
     expect(await finish("Reviewed B §1")).toEqual({ kind: "finish", text: "Reviewed B §1" });
     const steering = await admit(pool, owner, {
@@ -573,7 +581,7 @@ describe.skipIf(!connectionString)("session family", () => {
         state, { ...documents, extension: children, decide: async () => { throw Error("No decision"); } }),
     );
     expect(state.history.map((entry) => entry.role)).toEqual(["user", "assistant", "tool", "tool", "runtime", "user"]);
-    expect(context(state, { tools: [], instructions: "" })?.messages.map((entry) => entry.role))
+    expect(context(state, { tools: [], instructions: "", history: children.history })?.messages.map((entry) => entry.role))
       .toEqual(["system", "user", "user"]);
     expect(state.evidence).toEqual({});
     const scope = await transaction(pool, (db) => children.prepare(db, { ...lease, goal_version: 2 }, state));

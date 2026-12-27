@@ -2,11 +2,8 @@ import { z } from "zod";
 import { assistantMessageSchema, modelMessageSchema, modelToolCallSchema } from "./contracts";
 
 const key = z.string().regex(/^[\w.-]{1,96}$/);
-export const assignment = z.strictObject({
+export const baseAssignment = z.strictObject({
   id: key,
-  document: key.optional(),
-  assignee: z.enum(["parent", "reviewer"]).optional(),
-  freshReviewer: z.boolean().optional(),
   description: z.string().trim().min(1),
   dependsOn: z.array(key),
   criteria: z.array(z.string().trim().min(1)).min(1),
@@ -18,7 +15,7 @@ export const planSchema = z.object({
   goal: z.string().trim().min(1),
   stages: z
     .array(
-      assignment.extend({
+      baseAssignment.extend({
         status: z.enum(["pending", "completed", "partial"]),
         evidenceGoalVersion: z.int().positive().optional(),
         citations: z.array(z.string()).optional(),
@@ -52,36 +49,35 @@ const decision = z.object({
   elapsedMs: z.int().nonnegative(),
 });
 
-export const runSchema = z.object({
+export const pendingActionSchema = z.strictObject({
+  kind: z.string().trim().min(1),
+  id: z.uuid(),
+  originTurnId: z.uuid(),
+  goalVersion: z.int().positive(),
+  sessionId: z.uuid(),
+});
+
+export const delegation = z.strictObject({
+  requestId: z.uuid(),
+  callId: z.string().min(1),
+  stageId: key,
+  active: z.boolean(),
+});
+
+export const runSchema = z.strictObject({
+  pendingAction: pendingActionSchema.optional(),
+  publication: z.strictObject({
+    kind: z.enum(["accepted", "corrected", "fallback"]),
+    reason: z.string(),
+  }).optional(),
   failed: z.boolean().default(false),
-  previousCitations: z.array(z.string()).optional(),
-  previousComparison: z.boolean().optional(),
   previousTurnFailed: z.boolean().default(false),
-  previousTurnReviews: z
-    .array(
-      z.object({
-        document: key,
-        status: z.literal("completed"),
-        evidenceRefs: z.array(z.string()).min(1),
-      }),
-    )
-    .optional(),
   goalStart: z.int().nonnegative().optional(),
   turnStart: z.int().nonnegative().default(0),
   history: z.array(modelMessageSchema).default([]),
   plan: planSchema.optional(),
   goalVersion: z.int().positive().default(1),
-  delegations: z
-    .array(
-      z.object({
-        requestId: z.uuid(),
-        callId: z.string().min(1),
-        stageId: key,
-        document: key,
-        active: z.boolean(),
-      }),
-    )
-    .default([]),
+  delegations: z.array(delegation).default([]),
   evidence: z.record(z.string(), z.array(z.string())).default({}),
   journal: z.array(decision).default([]),
   retries: z.int().nonnegative().default(0),

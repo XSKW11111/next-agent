@@ -100,3 +100,19 @@ it("counts repeated read dispatches but excludes rejected duplicate IDs", () => 
   const retried = { ...decision, operations: decision.operations.map((row) => ({ ...row, attempts: 2 })) };
   expect(inspectTurn(runSchema.parse({ journal: [retried] })).duplicateActions).toBe(3);
 });
+
+it("hides arbitrary publication details and keeps unobserved publication unknown", () => {
+  const trace = inspectTurn(runSchema.parse({ publication: { kind: "fallback", reason: "secret" } }));
+  expect(trace).toMatchObject({ publication: { kind: "fallback", reason: "unknown" } });
+  expect(JSON.stringify(trace)).not.toContain("secret");
+  expect(inspectTurn(runSchema.parse({})).publication).toBeNull();
+});
+
+it("does not reward unobserved model or context checks in a legacy trial", () => {
+  const legacy = [{ key: "order/1", completed: true, duplicateActions: 0, latencyMs: 30, tokens: 2, costUsd: 0 }];
+  expect(compareTrials(legacy, legacy).baseline.metrics).toMatchObject({
+    measuredTrials: 0,
+    model: { draftGrade: { passed: 0, known: 0 } },
+    context: { priorExchange: { passed: 0, known: 0 } },
+  });
+});

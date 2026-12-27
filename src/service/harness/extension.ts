@@ -1,5 +1,7 @@
 import type { Pool, PoolClient } from "pg";
 import type { Decide, ModelMessage, ModelTool, ModelToolCall, Operation } from "./contracts";
+import type { PlanningPolicy } from "./plan";
+import type { HistoryPolicy } from "./context";
 import type { RunState } from "./state";
 import type { Effect, Lease } from "./store";
 
@@ -10,6 +12,8 @@ export type Observation = {
 };
 
 export type Extension = {
+  planning?: PlanningPolicy;
+  history?: HistoryPolicy;
   sweep?(pool: Pool): Promise<void>;
   isReceipt?(runtimeContent: string): boolean;
   prepare(
@@ -19,6 +23,7 @@ export type Extension = {
   ): Promise<{
     tools: readonly ModelTool[];
     instructions: string;
+    answerOnly?: boolean;
     explainUnavailable?(call: ModelToolCall): string | undefined;
   }>;
   intercept(db: PoolClient, lease: Lease, state: RunState, operation: Operation): Promise<Observation | undefined>;

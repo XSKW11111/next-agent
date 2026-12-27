@@ -6,9 +6,11 @@ import { runStep } from "../harness/driver";
 import { admit, createSession, events } from "../harness/store";
 import { runSchema } from "../harness/state";
 import { scoredLiveCases, type LiveTrialTrace } from "./live-cases";
-import { supportRuntime } from "./support-runtime";
+import { supportRuntime } from "../agents/support/runtime";
 import { supportFixture } from "./support-fixture";
 import { inspectTurn, sumKnown, type Trial } from "./inspect-turn";
+import { finalDraft, observeSupportTurn } from "./support-metrics";
+import type { TurnMetrics } from "./trial-metrics";
 
 const lookup = z.object({ kind: z.string() });
 async function runTrial(
@@ -20,13 +22,17 @@ async function runTrial(
   const sessionId = crypto.randomUUID(),
     owner = crypto.randomUUID().replaceAll("-", "").repeat(2);
   await createSession(pool, sessionId, owner);
-  const agent = supportRuntime(decide, supportFixture(item, sessionId));
+  const fixture = supportFixture(item, sessionId);
+  const measured: TurnMetrics[] = [];
+  const drafts: string[] = [];
   const replies: string[] = [],
     traces: LiveTrialTrace[] = [],
     turns: ReturnType<typeof inspectTurn>[] = [];
   const started = performance.now();
   let completed = true;
-  for (const text of item.turns) {
+  for (const [index, text] of item.turns.entries()) {
+    const observed = observeSupportTurn(decide, fixture);
+    const agent = supportRuntime(observed.decide, observed.execute);
     const receipt = await admit(pool, owner, {
       sessionId,
       requestId: crypto.randomUUID(),
@@ -39,9 +45,14 @@ async function runTrial(
     const state = runSchema.parse(z.object({ state: z.unknown() }).parse(row.rows[0]).state);
     const trace = inspectTurn(state);
     turns.push(trace);
-    const event = (await events(pool, owner, sessionId, 0))?.find(
-      (e) => e.turnId === receipt.turnId && e.kind === "completed",
-    );
+    const terminals = (await events(pool, owner, sessionId, 0))?.filter(
+      (e) => e.turnId === receipt.turnId && (e.kind === "completed" || e.kind === "failed"),
+    ) ?? [];
+    const event = terminals.find((e) => e.kind === "completed");
+    const terminal = terminals.length > 1 ? "multiple" : event ? "completed" : terminals.length ? "failed" : "missing";
+    measured.push(observed.measure(state, item, index, replies.at(-1), terminal, event?.text));
+    const draft = finalDraft(state);
+    if (draft !== undefined) drafts.push(draft);
     if (!event) {
       completed = false;
       break;
@@ -62,9 +73,17 @@ async function runTrial(
     });
     replies.push(event.text);
   }
+  const draftTraces = traces.map((trace, index) => ({
+    ...trace,
+    priorAssistantSentence: drafts[index - 1],
+  }));
   return {
     key: [item.id, item.variant ?? "default", trial].join("/"),
     completed: completed && item.grade(replies, traces),
+    metrics: {
+      draftPassed: drafts.length === item.turns.length ? item.grade(drafts, draftTraces) : null,
+      turns: measured,
+    },
     duplicateActions: turns.reduce((sum, row) => sum + row.duplicateActions, 0),
     latencyMs: performance.now() - started,
     tokens: sumKnown(turns.map((row) => row.tokens)),

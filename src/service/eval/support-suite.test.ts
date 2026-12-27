@@ -2,7 +2,7 @@ import { Pool } from "pg";
 import { expect, it } from "vitest";
 import { z } from "zod";
 import { runSchema } from "../harness/state";
-import { supportRuntime } from "./support-runtime";
+import { supportRuntime } from "../agents/support/runtime";
 import { runSuite } from "./support-suite";
 import { recordedSupport, supportFixture } from "./support-fixture";
 import { scoredLiveCases } from "./live-cases";
@@ -81,11 +81,16 @@ it("reuses one code for a repeated key and issues distinct codes to other custom
 });
 
 it.skipIf(!connectionString)(
-  "counts duplicate intercepted reads only after dispatch",
+  "does not dispatch a repeated private lookup after its receipt",
   async () => {
     const pool = new Pool({ connectionString });
     try {
       const rows = await runSuite(pool, async (request) => {
+        const last = request.messages.at(-1);
+        if (last?.role === "tool" && last.content.includes("tool not allowed")) {
+          // The recorded responder only understands successful fixture payloads.
+          return recordedSupport({ ...request, messages: request.messages.slice(0, -1) });
+        }
         const decision = await recordedSupport(request);
         const first = decision.message.toolCalls[0];
         if (first?.name !== "lookup_order") return decision;
@@ -94,7 +99,7 @@ it.skipIf(!connectionString)(
           message: { ...decision.message, toolCalls: [first, { ...first, id: crypto.randomUUID() }] },
         };
       });
-      expect(rows[0]).toMatchObject({ completed: true, duplicateActions: 1 });
+      expect(rows[0]).toMatchObject({ completed: true, duplicateActions: 0 });
     } finally {
       await pool.end();
     }
@@ -123,7 +128,7 @@ it.skipIf(!connectionString)(
       expect(instructions.get("handoff_proposed")).toContain('button labels "Confirm" and "Cancel"');
       expect(instructions.get("timezone_unresolved")).toContain("Early Risers could not verify the local time");
       expect(instructions.get("outside_window")).toContain("No Early Risers code was issued");
-      expect(instructions.get("promotion_eligible")).toContain("The server publishes verified action receipts");
+      expect(instructions.get("promotion_eligible")).toContain("The server checks the draft against verified receipts");
       expect(instructions.get("promotion_eligible")).not.toContain("The server does not append");
       expect(instructions.get("promotion_eligible")).toContain("Copy window and the issued code");
       expect(instructions.get("promotion_eligible")).not.toContain("No Early Risers code was issued");

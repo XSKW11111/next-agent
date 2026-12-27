@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { metricsSchema, publicationDecision, summarizeMetrics } from "./trial-metrics";
 import type { RunState } from "../harness/state";
 
 // Provider tool names are untrusted, including on rejected decisions.
@@ -28,6 +29,15 @@ export function sumKnown(values: readonly (number | null)[]) {
     : null;
 }
 
+export function pairedCall(batch: RunState["journal"][number], index: number) {
+  const call = batch.message.toolCalls[index];
+  const operation = batch.operations[index];
+  return operation?.status === "done" &&
+    call?.id === operation.call.id &&
+    call.name === operation.call.name &&
+    call.arguments === operation.call.arguments;
+}
+
 // Compare the same tool and wire arguments within one decision chain. A
 // customer's repeated request on a later turn starts a new chain.
 export function inspectTurn(state: RunState) {
@@ -36,12 +46,6 @@ export function inspectTurn(state: RunState) {
   const decisions = state.journal.map((batch) => {
     const parsed = usage.safeParse(batch.usage).data;
     const actions = batch.operations.map((operation, index) => {
-      const call = batch.message.toolCalls[index];
-      const paired =
-        operation.status === "done" &&
-        call?.id === operation.call.id &&
-        call.name === operation.call.name &&
-        call.arguments === operation.call.arguments;
       const key = JSON.stringify([batch.inputSeq, operation.call.name, operation.call.arguments]);
       if (operation.attempts > 0) {
         duplicateActions += operation.attempts - (seen.has(key) ? 0 : 1);
@@ -51,7 +55,7 @@ export function inspectTurn(state: RunState) {
         name: visibleTools.has(operation.call.name) ? operation.call.name : "unknown",
         status: operation.status,
         attempts: operation.attempts,
-        paired,
+        paired: pairedCall(batch, index),
       };
     });
     return {
@@ -63,6 +67,7 @@ export function inspectTurn(state: RunState) {
     };
   });
   return {
+    publication: publicationDecision(state),
     goalVersion: state.goalVersion,
     revision: state.plan?.revision,
     retries: state.retries,
@@ -75,6 +80,7 @@ export function inspectTurn(state: RunState) {
 
 export const trialSchema = z.strictObject({
   key: z.string().trim().min(1),
+  metrics: metricsSchema.optional(),
   completed: z.boolean(),
   duplicateActions: z.int().nonnegative(),
   latencyMs: z.number().nonnegative().nullable(),
@@ -90,6 +96,7 @@ export function summarize(rows: readonly Trial[]) {
   }
   return {
     trials: rows.length,
+    metrics: summarizeMetrics(rows),
     completed: rows.filter((row) => row.completed).length,
     duplicateActions: rows.reduce((sum, row) => sum + row.duplicateActions, 0),
     latencyMs: measure("latencyMs"),

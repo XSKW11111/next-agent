@@ -2,20 +2,23 @@ import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { z } from "zod";
+import { pilotAgent } from "../agents/pilot/agent";
+import { generalAgent } from "../agents/general";
 import { reserveChild } from "./budget";
 import { transaction, admit, createSession, events, claim } from "./store";
 import { runStep } from "./driver";
 import { drainInputs } from "./context";
 import { runSchema } from "./state";
-import { applyPlan } from "./plan";
+import { runSchema as pilotRunSchema } from "../agents/pilot/state";
+import { applyPlan } from "../agents/pilot/plan";
 import type { Runtime } from "./extension";
 import type { ModelToolCall, ModelRequest } from "./contracts";
-import { duplicatePlan, interruptedSearch } from "./baseline";
-import { withApprovals } from "./approvals";
-import { children } from "./children";
+import { duplicatePlan, interruptedSearch } from "../eval/harness-baseline";
+import { withApprovals } from "../agents/pilot/approvals";
+import { children } from "../agents/pilot/children";
 import { closeSession, retire } from "./child-directory";
-import { documents } from "./documents";
-import { comparePrompt, recordedReview, summaryPrompt } from "./recorded-review";
+import { documents } from "../agents/pilot/documents";
+import { comparePrompt, recordedChildren, recordedReview, summaryPrompt } from "../agents/pilot/recorded-review";
 
 const schema = "steps_" + crypto.randomUUID().replaceAll("-", "");
 const connectionString = process.env.AGENT_TEST_DATABASE_URL;
@@ -60,6 +63,47 @@ describe.skipIf(!connectionString)("step recovery", () => {
     await pool.query("drop schema " + schema + " cascade");
     await pool.end();
   });
+  it("keeps open-ended chat and its follow-up outside business response templates", async () => {
+    const { sessionId } = await start("Write a poem about SQL and a discount code in Markdown.");
+    const poem = "**SQL at dawn**\n\nEARLY-FICTION drifts away.";
+    const requests: ModelRequest[] = [];
+    const chat = generalAgent(async (request) => {
+      requests.push(request);
+      return reply(requests.length === 1 ? poem : '{"title":"SQL at dawn"}');
+    });
+    await drain(chat);
+    await admit(pool, owner, {
+      sessionId, lane: "next-turn", requestId: crypto.randomUUID(), text: "Return the title as JSON.",
+    });
+    await drain(chat);
+    expect(requests).toHaveLength(2);
+    expect(requests[0]?.tools).toEqual([]);
+    expect(requests[0]?.messages[0]?.content).not.toMatch(/synthetic pilot|Early Risers|shop|delivery time|handoff|document review/i);
+    expect(requests[0]?.messages[0]?.content).toContain("You do not represent a business or service");
+    expect(requests[1]?.messages).toContainEqual({ role: "assistant", content: poem, toolCalls: [] });
+    const published = await events(pool, owner, sessionId, 0);
+    expect(published?.filter((event) => event.kind === "completed").map((event) => event.text))
+      .toEqual([poem, '{"title":"SQL at dawn"}']);
+  });
+
+  it("keeps the live model's own response after a delegated comparison", async ({ onTestFinished }) => {
+    const { sessionId } = await start(comparePrompt);
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    await drain(pilotAgent(async (request) => {
+      const decision = recordedReview(request);
+      if (!decision) throw Error("Unexpected comparison");
+      return decision;
+    }));
+    await admit(pool, owner, {
+      sessionId, lane: "next-turn", requestId: crypto.randomUUID(), text: "Please recap the comparison.",
+    });
+    const answer = "Atlas arrived five days sooner (A §1, B §1).";
+    await drain(pilotAgent(async () => reply(answer)));
+    expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe(answer);
+  });
+
   it("requires a scoped plan before a multi-record batch while allowing individual direct reads", async () => {
     await start("Review these pilot records");
     const reads: string[] = [];
@@ -192,7 +236,7 @@ describe.skipIf(!connectionString)("step recovery", () => {
     expect(requests[3]?.tools.map((tool) => tool.name)).not.toContain("send_message");
     expect(result.expectedArguments.stages[0]).not.toHaveProperty("freshReviewer");
     expect(requests[0]?.messages[0]?.content).toContain(JSON.stringify(result.expectedArguments));
-    expect(applyPlan(runSchema.parse({}), result.expectedArguments)).toHaveProperty("accepted", true);
+    expect(applyPlan(pilotRunSchema.parse({}), result.expectedArguments)).toHaveProperty("accepted", true);
     expect((await pool.query("select from agent_requests where root_id=$1", [sessionId])).rowCount).toBe(1);
   });
 
@@ -223,7 +267,7 @@ describe.skipIf(!connectionString)("step recovery", () => {
     await enqueue("Ask the reviewer to confirm their citation");
     const lease = await claim(pool);
     if (!lease) throw Error("No follow-up");
-    const state = runSchema.parse({});
+    const state = pilotRunSchema.parse({});
     await transaction(pool, (db) => drainInputs(db, lease, state, agent));
     const prepare = () => transaction(pool, (db) => children.prepare(db, lease, state));
     const attempt = (childId: string) => ({
@@ -366,7 +410,7 @@ describe.skipIf(!connectionString)("step recovery", () => {
     expect(requests[7]?.messages[0]?.content).toContain("Pilot Atlas");
     expect(requests[7]?.messages.some((message) => message.role === "tool" && message.toolCallId === "prior")).toBe(false);
     const parent = await pool.query("select state from agent_turns where id=$1", [turnId]);
-    const saved = runSchema.parse(parent.rows[0]?.state);
+    const saved = pilotRunSchema.parse(parent.rows[0]?.state);
     expect(saved.plan?.stages).toMatchObject([
       { id: "A", status: "completed", citations: ["A#1"] },
       { id: "C", status: "pending", assignee: "reviewer" },
@@ -511,7 +555,7 @@ describe.skipIf(!connectionString)("step recovery", () => {
     onTestFinished(async () => {
       await closeSession(pool, owner, sessionId);
     });
-    await drain({ ...documents, extension: children, async decide(request) {
+    await drain({ ...documents, extension: recordedChildren, async decide(request) {
       const decision = recordedReview(request);
       if (!decision) throw Error("Unexpected comparison");
       return decision;
@@ -521,11 +565,11 @@ describe.skipIf(!connectionString)("step recovery", () => {
     });
     const lease = await claim(pool);
     if (!lease) throw Error("Missing follow-up");
-    const state = runSchema.parse({});
-    await transaction(pool, (db) => drainInputs(db, lease, state, { ...runtime, extension: children }));
+    const state = pilotRunSchema.parse({});
+    await transaction(pool, (db) => drainInputs(db, lease, state, { ...runtime, extension: recordedChildren }));
     const draft = "Pilot A was cancelled, while the shipping project took 12 days, cost $420 and needed two reviewers.";
     const publish = (overrides = {}) => transaction(pool, (db) =>
-      children.finish(db, lease, { ...state, ...overrides }, { kind: "finish", text: draft }),
+      recordedChildren.finish(db, lease, { ...state, ...overrides }, { kind: "finish", text: draft }),
     );
     expect(await publish()).toEqual({ kind: "finish", text:
       "A §1. Pilot Atlas delivered in 12 days, cost $420 and required two reviewers. B §1. Pilot Birch delivered in 17 days, cost $370 and required three reviewers.",
@@ -535,7 +579,7 @@ describe.skipIf(!connectionString)("step recovery", () => {
       { history: [...state.history, { role: "user", content: "Include prices only" }] },
       { history: [...state.history.slice(0, state.turnStart), { role: "user", content: "Recap in a table" }] },
     ]) expect(await publish(overrides)).toEqual({ kind: "finish", text: draft });
-    expect(await transaction(pool, (db) => children.finish(db, lease, state, { kind: "fail", text: draft })))
+    expect(await transaction(pool, (db) => recordedChildren.finish(db, lease, state, { kind: "fail", text: draft })))
       .toEqual({ kind: "fail", text: draft });
     expect(state.evidence).toEqual({});
   });

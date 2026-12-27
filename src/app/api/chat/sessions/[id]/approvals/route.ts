@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { approvalDecision } from "@/domain/approval";
 import { agentPool } from "@/infra/agent-pool";
-import { decideApproval } from "@/service/harness/approvals";
+import { decideApproval } from "@/service/agents/pilot/approvals";
 import { ownerHash } from "../../../session-ownership";
 
 export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {

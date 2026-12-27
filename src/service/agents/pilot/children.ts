@@ -2,14 +2,17 @@ import type { PoolClient } from "pg";
 import { z } from "zod";
 import {
   activity, assignmentFor, canMessage, canRecontact, citedReviewer, directory,
-  needsNewReviewer, requestFor, reserve, retire, settle,
+  needsNewReviewer, requestFor, reserve,
 } from "./child-directory";
-import { comparisonOrder, comparisonSummary, documentId, documents, parseArguments, readDocument, sourceFacts } from "./documents";
-import type { Extension, Observation } from "./extension";
-import { assignment, reservedCall, unsafeCallId, type RunState } from "./state";
-import { persistable } from "./persistence";
-import { citedRecords, readyStages, reviewCompletions } from "./plan";
-import type { Lease } from "./store";
+import { retire, settle } from "../../harness/child-directory";
+import { comparisonOrder, documentId, documents, parseArguments, readDocument, sourceFacts } from "./documents";
+import type { Extension, Observation } from "../../harness/extension";
+import { reservedCall, unsafeCallId } from "../../harness/state";
+import { assignment, type RunState } from "./state";
+import { persistable } from "../../harness/persistence";
+import { pilotHistory } from "./context";
+import { pilotPlanning, citedRecords, readyStages, reviewCompletions } from "./plan";
+import type { Lease } from "../../harness/store";
 
 const idleMilliseconds = z.coerce
   .number()
@@ -185,12 +188,14 @@ function readRefusal(state: RunState, input: unknown, work: ReturnType<typeof re
 }
 
 export const children: Extension = {
+  planning: pilotPlanning,
+  history: pilotHistory,
   async sweep(pool) {
     await pool.query(`update agent_children c set expired_at=clock_timestamp()
     where expires_at<=clock_timestamp() and expired_at is null
     and not exists(select from agent_requests r where r.child_id=c.child_id and r.outcome is null)`);
   },
-  async prepare(db, lease, state) {
+  async prepare(db, lease, state: RunState) {
     if (lease.root_id !== lease.session_id) return childScope(db, lease);
     const agents = await directory(db, lease);
     const requests = await activity(db, lease);
@@ -234,6 +239,19 @@ export const children: Extension = {
     const references = state.plan ? citedRecords(state) : new Set(state.previousCitations);
     const facts = sourceFacts(references);
     if (agents.length) tools.push(closeTool);
+    const completed = state.plan?.goalVersion === state.goalVersion && !pending.length &&
+      state.plan.stages.every((stage) => stage.status === "completed");
+    if (completed && facts.length) {
+      const instruction = "All stages are complete. Answer the latest request using the verified findings. Cite the relevant sections. Do not send another review request.";
+      return {
+        tools,
+        instructions: [instruction, ...facts, ...comparisonOrder(references)].join("\n"),
+        explainUnavailable(call) {
+          if (call.name === "send_message" || call.name === "run_agent")
+            return JSON.stringify({ error: instruction });
+        },
+      };
+    }
     return {
       tools,
       explainUnavailable(call) {
@@ -252,7 +270,9 @@ export const children: Extension = {
         if (!reviewer) {
           if (known?.priorReview && !canRecontact(state, known))
             return JSON.stringify({ error: "Use the latest cited reviewer for this record. No message was sent." });
-          return;
+          return JSON.stringify({
+            error: "Create a new plan with update_plan first. Give the stage the existing reviewer's document, then send_message with that stageId.",
+          });
         }
         return JSON.stringify({
           error: "No plan exists and no message was sent. Call update_plan alone with these arguments. Wait for acceptance before sending the reviewer a message.",
@@ -304,7 +324,7 @@ export const children: Extension = {
       ].join("\n"),
     };
   },
-  async intercept(db, lease, state, operation) {
+  async intercept(db, lease, state: RunState, operation) {
     const { name, arguments: raw } = operation.call;
     const input = parseArguments(raw);
     if (lease.root_id !== lease.session_id) {
@@ -367,7 +387,7 @@ export const children: Extension = {
     }
     return undefined;
   },
-  async consume(db, lease, state, payload) {
+  async consume(db, lease, state: RunState, payload) {
     const event = z
       .object({ kind: z.literal("child.result"), requestId: z.uuid(), goalVersion: z.int() })
       .parse(payload);
@@ -416,19 +436,12 @@ export const children: Extension = {
       }),
     };
   },
-  async finish(db, lease, state, effect) {
+  async finish(db, lease, state: RunState, effect) {
     if (effect.kind !== "finish" && effect.kind !== "fail") return effect;
     if (lease.root_id === lease.session_id) {
       if (effect.kind === "finish") {
         const pending = (await activity(db, lease)).find((result) => !result.outcome);
         if (pending) return { kind: "park", requestId: pending.requestId };
-        if (!state.plan) return { kind: "finish", text: comparisonSummary(state, effect.text) };
-        const references = citedRecords(state);
-        const missing = documentId.options
-          .filter((id) => references.has(id + "#1"))
-          .map((id) => id + " §1")
-          .filter((citation) => !effect.text.includes(citation));
-        if (missing.length) return { kind: "finish", text: effect.text + " (" + missing.join(", ") + ")" };
       }
       return effect;
     }

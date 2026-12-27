@@ -125,7 +125,7 @@ export async function enqueue(db: PoolClient, sessionId: string, requestId: stri
     sessionId,
     turn.id,
     requestId,
-    { kind: "user", text, changeGoal: false },
+    { kind: "user", text, changeGoal: false, queued: turn.status === "queued" },
   ]);
   if (turn.status === "ready") await publish(db, sessionId, turn.id, "input", text);
   return { turnId: turn.id, seq: 1 };

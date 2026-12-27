@@ -40,6 +40,7 @@ export type ModelRequest = {
   readonly tools: readonly ModelTool[];
   readonly signal?: AbortSignal;
   readonly requiredTool?: string;
+  readonly continuation?: string;
 };
 
 export type ModelDecision = {

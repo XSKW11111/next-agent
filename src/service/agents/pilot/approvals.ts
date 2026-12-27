@@ -1,13 +1,13 @@
 import type { Pool, PoolClient } from "pg";
 import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
-import { approvalCard, approvalDecision, handoffDetails, handoffReceipt } from "../../domain/approval";
+import { approvalCard, approvalDecision, handoffDetails, handoffReceipt } from "../../../domain/approval";
 import { advanceHandoff } from "./approval-graph";
-import { deliver, lockFamily, publish, transaction, type Lease } from "./store";
+import { deliver, lockFamily, publish, transaction, type Lease } from "../../harness/store";
 import { documentId, parseArguments, readDocument } from "./documents";
-import type { Extension } from "./extension";
-import type { Operation } from "./contracts";
-import type { RunState } from "./state";
+import type { Extension } from "../../harness/extension";
+import type { Operation } from "../../harness/contracts";
+import type { RunState } from "../../harness/state";
 
 const tool = {
   name: "request_handoff",
@@ -182,7 +182,7 @@ function isHandoffReport(sentence: string) {
   const text = sentence.replace(/[*_`]/g, "").trim().replace(/^[-+]\s*/, "");
   const status = text.replace(/^(?:status|outcome):\s*/i, "");
   return (
-    /\bhandoff\b|\boperation id:|^refund amount:/i.test(text) ||
+    /\b(?:handoff|refund(?:s|ed|ing)?|reimbursed|credited)\b|\boperation id:/i.test(text) ||
     /\b(?:pending|awaiting) (?:the )?human (?:approval|review|decision)\b/i.test(text) ||
     /^(?:pending|awaiting|waiting for) (?:approval|review|a decision)\b/i.test(status) ||
     /^(?:done|confirmed|declined|expired|revoked|unresolved|pending)?[.!]?$/i.test(status)
@@ -229,14 +229,22 @@ function presentHandoff(lease: Lease, state: RunState, proposal: string) {
     )
       continue;
     const status = "Synthetic handoff: " + receipt.data.outcome + ".";
+    const report = /^(?:the )?(?:simulated|synthetic) handoff(?: was| is| has been|:)? (\w+)[.!]?$/i.exec(proposal.trim());
+    if (report?.[1]?.toLowerCase() === receipt.data.outcome) return proposal;
     const answer = otherAnswers(state, proposal);
-    return answer ? status + "\n\n" + answer : status;
+    const text = answer ? status + "\n\n" + answer : status;
+    if (text !== proposal) {
+      state.publication = { kind: answer ? "corrected" : "fallback", reason: "handoff_receipt" };
+    }
+    return text;
   }
   return proposal;
 }
 
 export function withApprovals(base?: Extension): Extension {
   return {
+    planning: base?.planning,
+    history: base?.history,
     isReceipt(content) {
       return handoffReceipt.safeParse(parseArguments(content)).success || base?.isReceipt?.(content) === true;
     },

@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { recordedReview, comparePrompt, verifyPrompt } from "./recorded-review";
-import type { ModelMessage } from "./contracts";
+import type { ModelMessage } from "../../harness/contracts";
 
 it("uses only the active turn for command matching and tool receipts", () => {
   const past: ModelMessage[] = [

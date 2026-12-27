@@ -1,23 +1,29 @@
 import { persistable } from "./persistence";
 import { z } from "zod";
 import type { ModelTool } from "./contracts";
-import { assignment, planSchema, type Plan, type RunState } from "./state";
+import { baseAssignment, planSchema, type Plan, type RunState } from "./state";
 
-const proposal = z.strictObject({
-  goal: planSchema.shape.goal,
-  stages: z.array(assignment).min(1),
-});
-const create = proposal.extend({ action: z.literal("create") });
+type Assignment = z.infer<typeof baseAssignment>;
+type Stage = Plan["stages"][number];
+
+export type PlanningPolicy = {
+  assignment: typeof baseAssignment;
+  identifierGuidance: string;
+  guidance: string;
+  dependencyHint: string;
+  matches(stage: Assignment, proposed: Assignment): boolean;
+  prepare(state: RunState, stages: Assignment[]): string | undefined;
+  grantMatches(grant: RunState["delegations"][number], stage: Stage): boolean;
+  completionError(state: RunState, stage: Stage, evidence: string[]): string | undefined;
+  scheduling(stages: Assignment[]): string | undefined;
+  completions(state: RunState): { action: string; revision?: number; stageId: string; evidence: string[] }[];
+};
+
 const revision = z.int().positive();
-const revise = proposal.extend({ action: z.literal("revise"), revision });
-// Only project recognized snapshot fields for a retry. The submitted operation
-// remains rejected until the model sends a strict revision.
-const copiedStage = planSchema.shape.stages.element.partial().extend(assignment.shape).strict();
-const copiedRevision = revise.extend({ stages: z.array(copiedStage).min(1) });
 const resolve = z.strictObject({
   action: z.literal("complete"),
   revision,
-  stageId: assignment.shape.id,
+  stageId: baseAssignment.shape.id,
   evidence: z.array(z.string().min(1)).min(1),
 });
 const partial = resolve.extend({
@@ -25,12 +31,25 @@ const partial = resolve.extend({
   gap: z.string().trim().min(1),
   evidence: z.array(z.string().min(1)),
 });
-const action = z.discriminatedUnion("action", [create, revise, resolve, partial]);
 
-const identifierGuidance =
-  "Use the record letter alone for a document stage ID. Keep section citations out of IDs and dependsOn. ";
+function actions(policy?: PlanningPolicy) {
+  const editable = policy?.assignment ?? baseAssignment;
+  const proposal = z.strictObject({
+    goal: planSchema.shape.goal,
+    stages: z.array(editable).min(1),
+  });
+  const create = proposal.extend({ action: z.literal("create") });
+  const revise = proposal.extend({ action: z.literal("revise"), revision });
+  const saved = planSchema.shape.stages.element.pick({
+    status: true, evidence: true, citations: true, evidenceGoalVersion: true, gap: true,
+  });
+  const copiedStage = saved.partial().extend(editable.shape).strict();
+  const copiedRevision = revise.extend({ stages: z.array(copiedStage).min(1) });
+  const action = z.discriminatedUnion("action", [create, revise, resolve, partial]);
+  return { proposal, create, revise, copiedRevision, action, editable };
+}
 
-function planIssue(issue: z.core.$ZodIssue) {
+function planIssue(issue: z.core.$ZodIssue, policy?: PlanningPolicy) {
   const field = z.core.toDotPath(issue.path) || "arguments";
   if (field === "stages" && issue.code === "invalid_type")
     return {
@@ -40,24 +59,25 @@ function planIssue(issue: z.core.$ZodIssue) {
   if (issue.code === "invalid_format" && issue.format === "regex")
     return {
       field,
-      message: identifierGuidance + "Use 1–96 letters (A-Z, a-z), digits, underscores, dots or hyphens. No #.",
+      message: (policy?.identifierGuidance ?? "") + "Use 1–96 letters (A-Z, a-z), digits, underscores, dots or hyphens. No #.",
     };
   if (issue.code === "unrecognized_keys" && issue.path[0] === "stages")
     return {
       field,
       message: "Omit status, evidence, citations, evidenceGoalVersion and gap. The server retains resolved work. Writable fields are " +
-        Object.keys(assignment.shape).join(", ") + ".",
+        Object.keys((policy?.assignment ?? baseAssignment).shape).join(", ") + ".",
     };
   if (issue.code === "unrecognized_keys")
     return { field, message: "Remove fields outside the advertised action schema." };
   return { field, message: issue.message };
 }
 
-export function planTool(state: RunState): ModelTool {
+export function planTool(state: RunState, policy?: PlanningPolicy): ModelTool {
   const plan = state.plan;
+  const { proposal, create, revise } = actions(policy);
   const guidance =
-    identifierGuidance +
-    "For document stages set assignee to parent for your own work or reviewer for delegation. Use stage IDs in dependsOn and tool call IDs in evidence. One action per decision. ";
+    (policy?.guidance ?? "") +
+    "Use stage IDs in dependsOn and tool call IDs in evidence. One action per decision. ";
   if (!plan) {
     return {
       name: "update_plan",
@@ -94,7 +114,7 @@ export function planTool(state: RunState): ModelTool {
   };
 }
 
-function validStages(stages: z.infer<typeof proposal>["stages"]) {
+function validStages(stages: Assignment[]) {
   const remaining = new Map(stages.map((stage) => [stage.id, stage.dependsOn]));
   if (remaining.size !== stages.length) return false;
   const done = new Set<string>();
@@ -115,7 +135,10 @@ export function citedRecords(state: RunState) {
   );
 }
 
-export function readyStages(state: RunState) {
+export function readyStages<S extends Stage>(state: {
+  goalVersion: number;
+  plan?: { goalVersion: number; stages: S[] };
+}) {
   const plan = state.plan;
   if (!plan || plan.goalVersion !== state.goalVersion) return [];
   return plan.stages.filter(
@@ -127,67 +150,18 @@ export function readyStages(state: RunState) {
   );
 }
 
-function provesDocument(state: RunState, stage: Plan["stages"][number], id: string) {
-  if (!stage.document || !state.evidence[id]?.includes(stage.document + "#1")) return false;
-  const grant = state.delegations.find((entry) => entry.callId === id);
-  if (grant) return grant.active && grant.stageId === stage.id && grant.document === stage.document;
-  return !stage.freshReviewer && stage.assignee !== "reviewer" &&
-    !state.delegations.some((entry) => entry.active && entry.stageId === stage.id);
-}
-
-export function reviewCompletions(state: RunState) {
-  return readyStages(state).flatMap((stage) => {
-    const proof = Object.keys(state.evidence).find((id) => provesDocument(state, stage, id));
-    return proof
-      ? [{ action: "complete", revision: state.plan?.revision, stageId: stage.id, evidence: [proof] }]
-      : [];
-  });
-}
-
-function sameAssignment(stage: z.infer<typeof assignment>, candidate: z.infer<typeof assignment>) {
+export function sameAssignment(stage: Assignment, candidate: Assignment) {
   return (
     candidate.id === stage.id &&
-    candidate.document === stage.document &&
-    candidate.assignee === stage.assignee &&
-    !!candidate.freshReviewer === !!stage.freshReviewer &&
     candidate.description === stage.description &&
     JSON.stringify(stage.criteria) === JSON.stringify(candidate.criteria) &&
     JSON.stringify(stage.dependsOn) === JSON.stringify(candidate.dependsOn)
   );
 }
 
-function requiresReviewer(state: RunState, stage: Plan["stages"][number]) {
-  return stage.assignee === "reviewer" || stage.freshReviewer ||
-    state.delegations.some((grant) => grant.active && grant.stageId === stage.id);
-}
-
-function retainAssignments(state: RunState, stages: z.infer<typeof proposal>["stages"]) {
-  const previous = state.plan?.stages ?? [];
-  const removed = previous.filter((old) => old.document && !stages.some((stage) => stage.document === old.document));
-  const added = stages.filter((stage) => stage.document && !previous.some((old) => old.document === stage.document));
-  const unnamed = removed.filter((old) => !added.some((stage) => stage.id === old.id));
-  const replacements = added.filter((stage) => !removed.some((old) => old.id === stage.id));
-  const single = unnamed.length === 1 && replacements.length === 1;
-  if (!single && unnamed.some((old) => requiresReviewer(state, old)) &&
-    replacements.some((stage) => stage.assignee !== "reviewer" && !stage.freshReviewer))
-    return "Ambiguous replacement. Reuse the replaced stage ID or mark replacement reviews with assignee reviewer.";
-  for (const stage of stages) {
-    if (!stage.document) continue;
-    const retained = previous.find((old) => old.id === stage.id && old.document === stage.document);
-    const replacement = single && replacements[0] === stage ? unnamed[0] : removed.find((old) => old.id === stage.id);
-    const prior = retained ?? replacement;
-    if (!prior) continue;
-    if (retained && state.plan?.goalVersion === state.goalVersion && sameAssignment(retained, stage)) continue;
-    if (retained && retained.status !== "pending") {
-      stage.assignee ??= retained.assignee;
-      continue;
-    }
-    if (requiresReviewer(state, prior)) stage.assignee = "reviewer";
-    else stage.assignee ??= prior.assignee;
-  }
-}
-
-export function applyPlan(state: RunState, raw: unknown) {
+export function applyPlan(state: RunState, raw: unknown, policy?: PlanningPolicy) {
+  const { action, editable, copiedRevision } = actions(policy);
+  const matches = policy?.matches ?? sameAssignment;
   const current = state.plan;
   const reject = (error: string) => ({ error, plan: current ?? null });
   if (!persistable(raw)) return reject("invalid plan arguments");
@@ -195,7 +169,7 @@ export function applyPlan(state: RunState, raw: unknown) {
   if (!parsed.success) {
     const failure = {
       ...reject("invalid plan arguments"),
-      issues: parsed.error.issues.slice(0, 8).map(planIssue),
+      issues: parsed.error.issues.slice(0, 8).map((issue) => planIssue(issue, policy)),
     };
     if (current) {
       const copy = copiedRevision.safeParse(raw);
@@ -203,7 +177,7 @@ export function applyPlan(state: RunState, raw: unknown) {
       const expectedArguments = {
         ...copy.data,
         revision: current.revision,
-        stages: copy.data.stages.map((stage) => assignment.strip().parse(stage)),
+        stages: copy.data.stages.map((stage) => editable.strip().parse(stage)),
       };
       return {
         ...failure,
@@ -230,19 +204,17 @@ export function applyPlan(state: RunState, raw: unknown) {
     };
   if (input.action === "create" || input.action === "revise") {
     if (input.stages.length === 1 && input.stages[0]?.dependsOn.length)
-      return reject("Plan rejected. Retry update_plan with dependsOn set to [] for a single stage. Prior call IDs are not dependencies. Omit freshReviewer when reusing a reviewer.");
+      return reject("Plan rejected. Retry update_plan with dependsOn set to [] for a single stage. Prior call IDs are not dependencies." + (policy?.dependencyHint ?? ""));
     if (!validStages(input.stages)) return reject("duplicate, unknown or cyclic dependency");
-    const ambiguity = retainAssignments(state, input.stages);
-    if (ambiguity) return reject(ambiguity);
-    if (input.stages.some((stage) => stage.assignee === "parent" && stage.freshReviewer))
-      return reject("a parent stage cannot require a fresh reviewer");
+    const error = policy?.prepare(state, input.stages);
+    if (error) return reject(error);
     if (current && current.goalVersion === state.goalVersion && input.goal !== current.goal)
       return reject("goal change requires user authorization");
     if (
       current &&
       current.stages.some(
         (stage) =>
-          stage.status !== "pending" && !input.stages.some((candidate) => sameAssignment(stage, candidate)),
+          stage.status !== "pending" && !input.stages.some((candidate) => matches(stage, candidate)),
       )
     )
       return reject("retain resolved stages and their evidence");
@@ -253,7 +225,7 @@ export function applyPlan(state: RunState, raw: unknown) {
       if (
         !prior ||
         current?.goalVersion !== state.goalVersion ||
-        !input.stages.some((candidate) => sameAssignment(prior, candidate))
+        !input.stages.some((candidate) => matches(prior, candidate))
       ) {
         grant.active = false;
         delete state.evidence[grant.callId];
@@ -277,7 +249,7 @@ export function applyPlan(state: RunState, raw: unknown) {
     const eligible = new Set([
       ...Object.keys(state.evidence).filter((id) => {
         const grant = state.delegations.find((entry) => entry.callId === id);
-        return !grant || (grant.active && grant.stageId === stage.id && grant.document === stage.document);
+        return !grant || (grant.active && grant.stageId === stage.id && policy?.grantMatches(grant, stage));
       }),
       ...current.stages
         .filter(
@@ -292,24 +264,19 @@ export function applyPlan(state: RunState, raw: unknown) {
         eligibleEvidence: Object.fromEntries([...eligible].map((id) => [id, state.evidence[id] ?? []])),
       };
     }
-    if (
-      input.action === "complete" &&
-      stage.document &&
-      !input.evidence.some((id) => provesDocument(state, stage, id))
-    )
-      return reject("missing evidence for " + stage.document);
+    if (input.action === "complete") {
+      const error = policy?.completionError(state, stage, input.evidence);
+      if (error) return reject(error);
+    }
     stage.status = input.action === "complete" ? "completed" : "partial";
     stage.evidenceGoalVersion = state.goalVersion;
     stage.evidence = [...new Set(input.evidence)];
     if (input.action === "partial") stage.gap = input.gap;
     current.revision++;
   }
-  if ((input.action === "create" || input.action === "revise") && input.stages.some((stage) => stage.document)) {
-    return {
-      accepted: true,
-      plan: state.plan,
-      scheduling: "This plan change contacted no reviewers. Call run_agent or send_message for unassigned reviews.",
-    };
+  if (input.action === "create" || input.action === "revise") {
+    const scheduling = policy?.scheduling(input.stages);
+    if (scheduling) return { accepted: true, plan: state.plan, scheduling };
   }
   return { accepted: true, plan: state.plan };
 }
