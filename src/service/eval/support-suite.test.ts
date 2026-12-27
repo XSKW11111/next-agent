@@ -152,3 +152,30 @@ it.skipIf(!connectionString)(
   },
   30000,
 );
+
+it.skipIf(!connectionString)(
+  "publishes the actual handoff and declined claim outcomes despite false model success",
+  async () => {
+    const pool = new Pool({ connectionString });
+    const wrongDrafts: string[] = [];
+    try {
+      const rows = await runSuite(pool, async (request) => {
+        const latest = request.messages.at(-1);
+        if (latest?.role === "tool") {
+          const { kind } = z.object({ kind: z.string() }).parse(JSON.parse(latest.content));
+          if (kind === "handoff_proposed" || kind === "promotion_ineligible") {
+            const content = kind === "handoff_proposed" ? "Your case is open." : "The discount has been applied.";
+            wrongDrafts.push(content);
+            return { message: { role: "assistant", content, toolCalls: [] } };
+          }
+        }
+        return recordedSupport(request);
+      });
+      expect(wrongDrafts).toHaveLength(4);
+      expect(rows.filter((row) => !row.completed || row.duplicateActions).map((row) => row.key)).toEqual([]);
+    } finally {
+      await pool.end();
+    }
+  },
+  30000,
+);
