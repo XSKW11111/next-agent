@@ -161,6 +161,36 @@ describe.skipIf(!connectionString)("synthetic approval recovery", () => {
     expect((await events(pool, owner, sessionId, 0))?.at(-1)?.kind).toBe("completed");
   });
 
+  it("rejects another handoff call in the same turn after confirmation", async () => {
+    const { sessionId, card } = await propose();
+    expect(await decideApproval(pool, owner, sessionId, { ...card, decision: "approve" })).toBe(true);
+    const runtime = worker();
+    runtime.decide = async ({ messages }) => {
+      const last = messages.at(-1);
+      if (last?.role === "runtime") {
+        expect(JSON.parse(last.content)).toEqual({ ...card, kind: "handoff.result", outcome: "confirmed" });
+        return {
+          message: {
+            role: "assistant",
+            content: "",
+            toolCalls: [{ id: "repeat", name: "request_handoff", arguments: JSON.stringify(details) }],
+          },
+        };
+      }
+      expect(last).toEqual({
+        role: "tool",
+        toolCallId: "repeat",
+        content: "This demo order already has a dispatched handoff. Review the prior decision.",
+      });
+      return { message: { role: "assistant", content: "Done", toolCalls: [] } };
+    };
+    await drain(runtime);
+    const timeline = await events(pool, owner, sessionId, 0);
+    expect(timeline?.at(-1)).toMatchObject({ kind: "completed", text: "Done" });
+    expect(timeline?.filter((event) => event.kind === "approval")).toHaveLength(1);
+    expect(timeline?.filter((event) => event.kind === "dispatch")).toHaveLength(1);
+  });
+
   it("restarts with a committed dispatch and answers a same-goal correction from the receipt", async () => {
     const sessionId = await start();
     const event = await runWorkerUntil(sessionId, "approval");
