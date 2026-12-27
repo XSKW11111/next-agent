@@ -206,7 +206,13 @@ describe.skipIf(!connectionString)("synthetic approval recovery", () => {
     );
   });
 
-  it("preserves a document answer and unrelated status alongside a false handoff sentence", async () => {
+  it.each([
+    ["The handoff is pending. Atlas delivered in 12 days (A §1).", "Atlas delivered in 12 days (A §1)."],
+    [
+      "Atlas delivered in 12 days (A §1) and the handoff is pending.",
+      "A §1. Pilot Atlas delivered in 12 days, cost $420 and required two reviewers.",
+    ],
+  ])("retains evidence and unrelated review status for %s", async (proposal, answer) => {
     const { sessionId, card } = await propose();
     expect(await decideApproval(pool, owner, sessionId, { ...card, decision: "approve" })).toBe(true);
     await admit(pool, owner, {
@@ -232,14 +238,14 @@ describe.skipIf(!connectionString)("synthetic approval recovery", () => {
         return {
           message: {
             role: "assistant",
-            content: "The handoff is pending. Atlas delivered in 12 days (A §1).\nStatus: review complete.",
+            content: proposal + "\nStatus: review complete.",
             toolCalls: [],
           },
         };
       },
     });
     expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe(
-      "Synthetic handoff: confirmed.\n\nAtlas delivered in 12 days (A §1).\nStatus: review complete.",
+      "Synthetic handoff: confirmed.\n\n" + answer + "\nStatus: review complete.",
     );
   });
 
