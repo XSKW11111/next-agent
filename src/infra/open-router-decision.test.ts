@@ -144,3 +144,37 @@ test.each([
   const decide = openRouterDecision(config, async () => response);
   await expect(decide({ messages: duplicatePlan.request, tools })).rejects.toThrow(/^((Invalid|Incomplete) OpenRouter decision|OpenRouter decision failed with status 429)$/);
 });
+
+test.each(["json", "stream"])("preserves exact %s tool identity through replay", async format => {
+  const call = { id: " plan-1 ", type: "function", function: { name: " update_plan ", arguments: "{}" } };
+  const requests: unknown[] = [];
+  const decide = openRouterDecision(config, async (_, init) => {
+    requests.push(JSON.parse(String(init?.body)));
+    if (requests.length === 2) return Response.json({ choices: [{ message: { content: "Done" } }] });
+    if (format === "json") return Response.json({ choices: [{ message: { tool_calls: [call] } }] });
+    const event = { choices: [{ delta: { tool_calls: [{ index: 0, ...call }] }, finish_reason: "tool_calls" }] };
+    return new Response("data: " + JSON.stringify(event) + "\n\ndata: [DONE]\n\n", {
+      headers: { "content-type": "text/event-stream" },
+    });
+  });
+  const { message } = await decide({ messages: duplicatePlan.request, tools });
+  const [received] = message.toolCalls;
+  expect(received).toEqual({ id: " plan-1 ", name: " update_plan ", arguments: "{}" });
+  if (!received) throw new Error("Missing tool call");
+  await decide({
+    messages: [...duplicatePlan.request, message, { role: "tool", toolCallId: received.id, content: "Unknown tool" }],
+    tools,
+  });
+  expect(requests[1]).toMatchObject({ messages: [
+    ...duplicatePlan.request,
+    { role: "assistant", tool_calls: [call] },
+    { role: "tool", tool_call_id: " plan-1 ", content: "Unknown tool" },
+  ] });
+});
+
+test.each([[" ", "update_plan"], ["plan-1", "\t"]])("rejects whitespace-only tool identifiers", async (id, name) => {
+  const decide = openRouterDecision(config, async () => Response.json({
+    choices: [{ message: { tool_calls: [{ id, function: { name, arguments: "{}" } }] } }],
+  }));
+  await expect(decide({ messages: duplicatePlan.request, tools })).rejects.toThrow("Invalid OpenRouter decision");
+});

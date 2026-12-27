@@ -1,8 +1,8 @@
 import { z } from "zod";
 
 export const modelToolCallSchema = z.object({
-  id: z.string().trim().min(1),
-  name: z.string().trim().min(1),
+  id: z.string().regex(/\S/),
+  name: z.string().regex(/\S/),
   // Keep the original wire string even when argument validation fails at dispatch.
   arguments: z.string(),
 });
