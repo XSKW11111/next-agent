@@ -77,7 +77,7 @@ describe.skipIf(!connectionString)("step recovery", () => {
     });
     await drain(chat);
     expect(requests).toHaveLength(2);
-    expect(requests[0]?.tools).toEqual([]);
+    expect(requests[0]?.tools.map((tool) => tool.name)).toEqual(["run_agent", "send_message", "wait_agent", "close_agent", "update_plan"]);
     expect(requests[0]?.messages[0]?.content).not.toMatch(/synthetic pilot|Early Risers|shop|delivery time|handoff|document review/i);
     expect(requests[0]?.messages[0]?.content).toContain("You do not represent a business or service");
     expect(requests[1]?.messages).toContainEqual({ role: "assistant", content: poem, toolCalls: [] });

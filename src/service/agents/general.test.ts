@@ -1,0 +1,199 @@
+import { readFile } from "node:fs/promises";
+import { Pool } from "pg";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { z } from "zod";
+import { generalAgent } from "./general";
+import { defineTool } from "../harness/tool-registry";
+import { admit, createSession, events } from "../harness/store";
+import { runStep } from "../harness/driver";
+import type { Runtime } from "../harness/extension";
+import type { ModelToolCall } from "../harness/contracts";
+
+const schema = "general_" + crypto.randomUUID().replaceAll("-", "");
+const connectionString = process.env.AGENT_TEST_DATABASE_URL;
+const pool = new Pool({ connectionString, options: "-c search_path=" + schema });
+const owner = "c".repeat(64);
+const reply = (content: string, toolCalls: ModelToolCall[] = []) =>
+  ({ message: { role: "assistant", content, toolCalls } }) as const;
+
+async function start(text: string) {
+  const sessionId = crypto.randomUUID();
+  await createSession(pool, sessionId, owner);
+  const receipt = await admit(pool, owner, {
+    sessionId,
+    lane: "next-turn",
+    requestId: crypto.randomUUID(),
+    text,
+  });
+  if ("error" in receipt) throw Error(receipt.error);
+  return { sessionId, turnId: receipt.turnId };
+}
+
+async function drain(agent: Runtime) {
+  for (let i = 0; i < 50; i++) if (!(await runStep(pool, agent))) return;
+  throw Error("worker did not become idle");
+}
+
+describe.skipIf(!connectionString)("general tools", () => {
+  beforeAll(async () => {
+    await pool.query("create schema " + schema);
+    await pool.query(await readFile("supabase/migrations/20261227000000_agent.sql", "utf8"));
+    await pool.query(await readFile("supabase/migrations/20261227000050_agent_budget.sql", "utf8"));
+    await pool.query(await readFile("supabase/migrations/20261227000100_agent_children.sql", "utf8"));
+    await pool.query(await readFile("supabase/migrations/20261227000300_agent_general_children.sql", "utf8"));
+  });
+  afterAll(async () => {
+    await pool.query("drop schema " + schema + " cascade");
+    await pool.end();
+  });
+  it("discovers and dispatches an application tool with its own schema and permissions", async () => {
+    await start("Count these letters");
+    const seen: string[] = [];
+    const count = defineTool({
+      name: "count_letters",
+      description: "Count letters",
+      roles: ["root"],
+      effect: "read",
+      approval: "none",
+      input: z.strictObject({ word: z.string().trim().min(1) }),
+      async handler({ word }) {
+        seen.push(word);
+        return { text: String(word.length), evidenceRefs: [] };
+      },
+    });
+    let ready = false;
+    let observed = false;
+    const agent = generalAgent(async ({ tools, messages }) => {
+      expect(tools.map((tool) => tool.name)).toContain("count_letters");
+      if (!ready) {
+        ready = true;
+        return reply("", [
+          { id: "wrong", name: "count_letters", arguments: '{"word":1}' },
+          { id: "right", name: "count_letters", arguments: '{"word":"  sky  "}' },
+        ]);
+      }
+      expect(messages.slice(-2)).toEqual([
+        { role: "tool", toolCallId: "wrong", content: "invalid tool arguments" },
+        { role: "tool", toolCallId: "right", content: "3" },
+      ]);
+      observed = true;
+      return reply("Three");
+    }, [count]);
+    await drain(agent);
+    expect(seen).toEqual(["sky"]);
+    expect(observed).toBe(true);
+  });
+
+  it("binds planned findings to the dispatch call and accepts them only after child completion", async () => {
+    const { sessionId } = await start("Delegate the title stage.");
+    const stage = { id: "title", description: "Find a title", criteria: ["Brief"], dependsOn: [] };
+    const call = (id: string, name: string, args: unknown) =>
+      reply("", [{ id, name, arguments: JSON.stringify(args) }]);
+    const agent = generalAgent(async ({ messages, tools }) => {
+      const last = messages.at(-1);
+      if (!tools.length) {
+        expect(JSON.parse(last?.content ?? "")).toEqual({
+          task: "Offer a title", criteria: ["Brief"], assignment: "Find a title",
+        });
+        return reply("Dawn");
+      }
+      if (last?.role === "user") return call("plan", "update_plan", {
+        action: "create", goal: "Name the story", stages: [stage],
+      });
+      if (last?.role === "tool" && last.toolCallId === "plan")
+        return call("delegate", "run_agent", { stageId: stage.id, task: "Offer a title" });
+      if (last?.role === "tool" && last.toolCallId === "delegate") {
+        const receipt = z.object({ requestId: z.uuid() }).parse(JSON.parse(last.content));
+        return call("wait", "wait_agent", receipt);
+      }
+      if (last?.role === "tool" && last.toolCallId === "resolve") {
+        expect(JSON.parse(last.content)).toMatchObject({ accepted: true });
+        return reply("Dawn");
+      }
+      expect(messages.some((entry) => entry.role === "runtime" && entry.content.includes("Dawn"))).toBe(true);
+      return call("resolve", "update_plan", {
+        action: "complete", revision: 1, stageId: stage.id, evidence: ["delegate"],
+      });
+    });
+    await drain(agent);
+    expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe("Dawn");
+  });
+
+  it("routes asynchronous results to their parent and reuses an expired general child with only its granted tool", async () => {
+    const { sessionId } = await start("Ask a helper to suggest a title.");
+    let childId = "";
+    const findings: string[] = [];
+    const assignments: string[] = [];
+    const restored: string[] = [];
+    const childTools: string[][] = [];
+    const rootTools: string[][] = [];
+    const call = (name: string, args: unknown) =>
+      reply("", [{ id: crypto.randomUUID(), name, arguments: JSON.stringify(args) }]);
+    const agent = generalAgent(async ({ messages, tools }) => {
+      const last = messages.at(-1);
+      if (tools.some((tool) => tool.name === "child_lookup")) {
+        childTools.push(tools.map((tool) => tool.name));
+        if (last?.role === "tool") {
+          if (last.content.includes("tool not allowed")) return call("child_lookup", {});
+          expect(last.content).toBe("Looked up");
+          return reply("First title");
+        }
+        expect(last?.role).toBe("user");
+        assignments.push(last?.content ?? "");
+        restored.push(messages.filter((entry) => entry.role === "runtime").map((entry) => entry.content).join(""));
+        if (assignments.length === 1) return call("run_agent", { task: "recurse" });
+        return reply("Second title");
+      }
+      rootTools.push(tools.map((tool) => tool.name));
+      if (last?.role === "user") {
+        if (!childId) return call("run_agent", { task: "Suggest a title" });
+        expect(messages[0]?.content).toContain(childId);
+        return call("send_message", { childId, message: "Try again" });
+      }
+      if (last?.role === "tool") {
+        const accepted = z.object({ accepted: z.literal(true), childId: z.uuid(), requestId: z.uuid() })
+          .safeParse(JSON.parse(last.content));
+        if (accepted.success) {
+          childId = accepted.data.childId;
+          return call("wait_agent", { requestId: accepted.data.requestId });
+        }
+      }
+      const result = [...messages].reverse().find((message) => message.role === "runtime");
+      if (!result) throw Error("Missing result");
+      const receipt = z.object({ kind: z.literal("child.result"), summary: z.string(), callId: z.string() })
+        .parse(JSON.parse(result.content));
+      if (!findings.length) {
+        expect(result.content).toContain("catalog:oak");
+        expect(messages[0]?.content).not.toContain("catalog:oak");
+      }
+      findings.push(receipt.summary);
+      return reply(receipt.summary);
+    }, [defineTool({
+      name: "child_lookup",
+      description: "Read assignment data",
+      roles: ["child"],
+      input: z.strictObject({}),
+      effect: "read",
+      approval: "none",
+      async handler() {
+        return { text: "Looked up", evidenceRefs: ["catalog:oak"] };
+      },
+    })]);
+    await drain(agent);
+    expect(childTools).toEqual([["child_lookup"], ["child_lookup"], ["child_lookup"]]);
+    expect(rootTools[0]).toEqual(["run_agent", "send_message", "wait_agent", "close_agent", "update_plan"]);
+    expect(findings).toEqual(["First title"]);
+    await pool.query("update agent_children set expires_at=clock_timestamp() where root_id=$1", [sessionId]);
+    await admit(pool, owner, { sessionId, lane: "next-turn", requestId: crypto.randomUUID(), text: "Ask again." });
+    await drain(agent);
+    expect(findings).toEqual(["First title", "Second title"]);
+    expect(assignments).toEqual(["Suggest a title", "Try again"]);
+    expect(restored[1]).toContain("First title");
+    expect(restored[1]).toContain("catalog:oak");
+    const saved = await pool.query("select evidence from agent_requests where root_id=$1 order by summary", [sessionId]);
+    expect(saved.rows).toEqual([{ evidence: ["catalog:oak"] }, { evidence: [] }]);
+    const rows = await pool.query("select child_id, outcome from agent_requests where root_id=$1", [sessionId]);
+    expect(rows.rows).toEqual(Array(2).fill({ child_id: childId, outcome: "completed" }));
+    expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe("Second title");
+  });
+});

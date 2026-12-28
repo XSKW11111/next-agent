@@ -221,6 +221,7 @@ export function applyPlan(state: RunState, raw: unknown, policy?: PlanningPolicy
     // A revision can replace a pending stage while retaining its ID and goal.
     // Retire the old grant permanently, including evidence already consumed.
     for (const grant of state.delegations) {
+      if (grant.independent) continue;
       const prior = current?.stages.find((stage) => stage.id === grant.stageId);
       if (
         !prior ||
@@ -249,7 +250,9 @@ export function applyPlan(state: RunState, raw: unknown, policy?: PlanningPolicy
     const eligible = new Set([
       ...Object.keys(state.evidence).filter((id) => {
         const grant = state.delegations.find((entry) => entry.callId === id);
-        return !grant || (grant.active && grant.stageId === stage.id && policy?.grantMatches(grant, stage));
+        if (!grant) return true;
+        if (!grant.active || grant.independent || grant.stageId !== stage.id) return false;
+        return policy?.grantMatches(grant, stage) ?? true;
       }),
       ...current.stages
         .filter(

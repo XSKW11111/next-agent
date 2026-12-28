@@ -18,9 +18,50 @@ Run `npm run dev` and open the local address shown by Next. In the second termin
 
 To use the live OpenRouter adapter, supply `OPENROUTER_API_KEY` and `AI_MODEL` in the worker environment, then run `AGENT_PROFILE=openrouter npm run agent:worker`. This profile sends the selected context to OpenRouter and incurs provider charges. The worker reserves a spend estimate before generation. Reported cost reconciles the reservation. Missing cost or an interrupted response consumes the estimate.
 
-Live chat accepts open-ended requests in the user's language and format. It publishes the model's answer without the shop's response templates or the recorded walkthrough's citation and summary formatting. Live chat has no application tools by default. To enable synthetic document review and simulated handoffs, run `AGENT_TOOLS=pilot AGENT_PROFILE=openrouter npm run agent:worker`. Use a separate database for each application so workers never claim another application’s sessions. The worker checks permissions, waits for pending work and uses verified receipts for approval outcomes. A free-form answer by itself does not prove that an action ran.
+Live chat accepts open-ended requests in the user's language and format. It publishes the model's answer without the shop's response templates or the recorded walkthrough's citation and summary formatting. The default worker can plan and delegate general tasks. It gives helpers no tools by default. To enable synthetic document review and simulated handoffs, run `AGENT_TOOLS=pilot AGENT_PROFILE=openrouter npm run agent:worker`. Use a separate database for each application so workers never claim another application’s sessions. The worker checks permissions, waits for pending work and uses verified receipts for approval outcomes. A free-form answer by itself does not prove that an action ran.
 
 The [support evaluation](docs/harness-evaluation.md) loads its own shop instructions, tools and publisher. Its scores describe that application. They do not measure general chat.
+
+### Delegate general tasks
+
+On an existing pilot database, run the pending migrations through `20261227000300_agent_general_children.sql` before starting the new worker. The migration keeps each existing reviewer's document grant. A general helper has a null scope and no document access.
+
+Try “Ask a helper to suggest a title for a story about a lighthouse. Return its suggestion.” In the same session, ask “Send the same helper a message to shorten its title. Return its new result.” The parent can use these tools.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `run_agent` | `task`, optional `stageId` | An acceptance receipt with `childId` and `requestId` |
+| `send_message` | `childId`, `message`, optional `stageId` | A fresh request for the same helper, including after idle expiry |
+| `wait_agent` | `requestId` alone | Current status. The worker parks if the request is still open. |
+| `close_agent` | `childId` | Permanent closure and cancellation of outstanding work |
+| `update_plan` | One planning action | A new or revised plan, or a stage resolution |
+
+A helper's result arrives separately as `child.result` on the originating turn and goal. The result includes the helper's summary and source references as untrusted data. A successful planned request grants evidence only to its assigned stage. Creating a plan during an independent request preserves its result without granting it stage evidence. An idle helper restores its last completed result as untrusted data. A new task can run without a plan. With an active plan, delegate a ready stage by ID. After checking the result, cite the original delegation call ID in the stage's evidence.
+
+### Register a tool
+
+Pass trusted tool definitions to `generalAgent` when composing the worker. This example exposes a local read to the parent.
+
+```ts
+import { z } from "zod";
+import { generalAgent } from "./src/service/agents/general";
+import { defineTool } from "./src/service/harness/tool-registry";
+
+const count = defineTool({
+  name: "count_letters",
+  description: "Count letters in a word",
+  input: z.strictObject({ word: z.string().trim().min(1) }),
+  roles: ["root"],
+  effect: "read",
+  approval: "none",
+  async handler({ word }) {
+    return { text: String(word.length), evidenceRefs: [] };
+  },
+});
+const agent = generalAgent(decide, [count]);
+```
+
+The registry derives the model schema from the input and validates arguments again at dispatch. Grant `child` explicitly for a helper. Duplicate names and the built-in `update_plan` fail registration. Handlers run serially in the driver's checkpoint transaction. Use `concurrency: "isolated"` to reject a call mixed with other tools. Keep effects local to the transaction and use the supplied operation ID for retries. The registry withholds approval-required tools and external writes. The pilot’s approval workflow owns its simulated handoff.
 
 ### Delegate a comparison and recover it
 

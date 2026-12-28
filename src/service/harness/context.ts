@@ -8,6 +8,7 @@ import { runSchema, type RunState } from "./state";
 import type { Lease } from "./store";
 
 export type HistoryPolicy = {
+  childCheckpoint?(db: PoolClient, lease: Lease): Promise<ModelMessage | undefined>;
   checkpoint?: z.ZodType<RunState>;
   prior?(state: RunState): ModelMessage[];
   visible?(state: RunState): ModelMessage[];
@@ -70,6 +71,10 @@ export async function drainInputs(db: PoolClient, lease: Lease, state: RunState,
         ];
       }
     }
+  }
+  if (lease.cursor_seq === 0 && lease.root_id !== lease.session_id) {
+    const checkpoint = await runtime.extension?.history?.childCheckpoint?.(db, lease);
+    if (checkpoint) state.history.push(checkpoint);
   }
   if (lease.cursor_seq === 0) state.turnStart = state.history.length;
   const inbox = await db.query(

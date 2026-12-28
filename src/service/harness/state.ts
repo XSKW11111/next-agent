@@ -61,6 +61,7 @@ export const delegation = z.strictObject({
   requestId: z.uuid(),
   callId: z.string().min(1),
   stageId: key,
+  independent: z.literal(true).optional(),
   active: z.boolean(),
 });
 

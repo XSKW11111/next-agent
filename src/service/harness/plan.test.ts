@@ -165,3 +165,16 @@ it("keeps domain fields out of the default plan schema and rejects them at dispa
   expect(applyPlan(state, { ...args, stages })).toHaveProperty("error");
   expect(state.plan).toBeUndefined();
 });
+
+it("keeps independent requests live when a plan is created without granting stage evidence", () => {
+  const state = runSchema.parse({
+    delegations: [{
+      requestId: crypto.randomUUID(), stageId: "compare", callId: "independent", active: true, independent: true,
+    }],
+  });
+  expect(applyPlan(state, args)).toMatchObject({ accepted: true });
+  expect(state.delegations[0]?.active).toBe(true);
+  state.evidence.independent = ["child.result"];
+  expect(applyPlan(state, { action: "complete", revision: 1, stageId: "compare", evidence: ["independent"] }))
+    .toMatchObject({ error: "invalid stage evidence" });
+});
