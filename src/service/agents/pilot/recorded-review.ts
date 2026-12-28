@@ -134,6 +134,7 @@ export function recordedReview({ messages: all, turnStart = 1 }: ModelRequest): 
   }
   const followUp = users.some((input) => input.content === verifyPrompt);
   if (followUp) {
+    if (receipt(messages, "recheck")) return resolve(messages, "recheck", "C", 1);
     const comparison = [...priorMessages].reverse().find(
       (message) => message.role === "user" && message.content === comparePrompt,
     );
@@ -146,13 +147,11 @@ export function recordedReview({ messages: all, turnStart = 1 }: ModelRequest): 
         goal: verifyPrompt,
         stages: [stage("C")],
       });
-    if (!receipt(messages, "recheck"))
-      return action("recheck", "send_message", {
-        childId: prior.childId,
-        stageId: "C",
-        message: "Check the citation again.",
-      });
-    return resolve(messages, "recheck", "C", 1);
+    return action("recheck", "send_message", {
+      childId: prior.childId,
+      stageId: "C",
+      message: "Check the citation again.",
+    });
   }
   if (!users.some((input) => input.content === comparePrompt)) return undefined;
   const other = users.some((input) => input.content === replacePrompt) ? "C" : "B";

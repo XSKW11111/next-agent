@@ -828,6 +828,13 @@ describe.skipIf(!connectionString)("session family", () => {
         text: verifyPrompt,
       });
       await drain();
+      const verification = await restarted.query(
+        "select text from agent_events where session_id=$1 and kind='completed' order by seq desc limit 1",
+        [sessionId],
+      );
+      expect(verification.rows[0]?.text).toBe(
+        "Verified: C §1. Pilot Cedar delivered in 9 days, cost $510 and required one reviewer.",
+      );
       const returning = parentRequests.find((entry) => entry.messages.at(-1)?.role === "tool" &&
         entry.messages.some((message) => message.role === "tool" && message.toolCallId === "follow-plan"));
       expect(returning?.tools.map((tool) => tool.name)).toContain("send_message");
