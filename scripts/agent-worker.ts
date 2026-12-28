@@ -3,7 +3,8 @@ import { z } from "zod";
 import { agentPool, stopAgentPool } from "../src/infra/agent-pool";
 import { openRouterDecision } from "../src/infra/open-router-decision";
 import { runStep, type Runtime } from "../src/service/harness/driver";
-import { generalAgent } from "../src/service/agents/general";
+import { configuredGeneralAgent } from "../src/service/agents/general-tools";
+import type { Decide } from "../src/service/harness/contracts";
 import { pilotAgent } from "../src/service/agents/pilot/agent";
 import { recordedAgent } from "../src/service/agents/pilot/recorded-review";
 
@@ -11,7 +12,7 @@ const profile = z.enum(["recorded", "openrouter"]).parse(process.env.AGENT_PROFI
 
 const liveAgent = z.enum(["none", "pilot"]).default("none").parse(process.env.AGENT_TOOLS) === "pilot"
   ? pilotAgent
-  : generalAgent;
+  : (decide: Decide) => configuredGeneralAgent(decide, agentPool(), process.env);
 const runtime: Runtime = profile === "recorded"
   ? recordedAgent(z.coerce.number().int().min(0).max(40000).default(0).parse(process.env.AGENT_RECORDED_DELAY_MS))
   : liveAgent(openRouterDecision(

@@ -1,8 +1,8 @@
-import { Client } from "pg";
+import { Client, Pool } from "pg";
 import { expect, it, vi } from "vitest";
 import { z } from "zod";
 import { runSchema } from "./state";
-import { buildRegistry, defineTool, type ToolContext } from "./tool-registry";
+import { buildRegistry, defineReadTool, defineTool, type ToolContext } from "./tool-registry";
 
 const db = new (class extends Client {
   release = vi.fn();
@@ -133,4 +133,26 @@ it("blocks direct dispatch of approval tools and external writes", async () => {
     });
   }
   expect(handler).toHaveBeenCalledTimes(0);
+});
+
+it("defers authorized reads and checks the grant, role and arguments again outside the lock", async () => {
+  const signal = new AbortController().signal;
+  const pool = new Pool();
+  const handler = vi.fn(async ({ query }: z.output<typeof input>) => ({ text: query, evidenceRefs: [] }));
+  const reads = buildRegistry([defineReadTool({ name: "find", description: "Find", input, roles: ["root"], handler })]);
+  const call = context('{"query":"  evidence "}');
+  expect(await reads.execute(call, ["find"], 1)).toBeUndefined();
+  expect(handler).toHaveBeenCalledTimes(0);
+  const invoke = ({ lease, operation }: ToolContext, grants: string[]) =>
+    reads.read({ pool, signal, lease, operation }, grants);
+  expect(await invoke(call, [])).toEqual({ text: "tool not allowed", evidenceRefs: [] });
+  expect(await invoke(context('{"query":"ok"}', crypto.randomUUID()), ["find"])).toEqual({
+    text: "tool not allowed", evidenceRefs: [],
+  });
+  expect(await invoke(context("{}"), ["find"])).toEqual({ text: "invalid tool arguments", evidenceRefs: [] });
+  expect(await invoke(call, ["find"])).toEqual({ text: "evidence", evidenceRefs: [] });
+  expect(handler).toHaveBeenCalledExactlyOnceWith({ query: "evidence" }, {
+    pool, signal, operation: call.operation, lease: call.lease,
+  });
+  await pool.end();
 });

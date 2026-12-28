@@ -22,9 +22,42 @@ Live chat accepts open-ended requests in the user's language and format. It publ
 
 The [support evaluation](docs/harness-evaluation.md) loads its own shop instructions, tools and publisher. Its scores describe that application. They do not measure general chat.
 
+### Grant general tools to the worker
+
+Apply the migrations through `20261227000400_agent_workspace.sql`. Use Node 22.22 or later in the Node 22 line. The general worker accepts two independent comma-separated lists. An empty list grants no optional tools. All helpers use the child list, including helpers resumed on a later turn. Configure every worker on the database alike and restart them together when changing grants. A helper can share findings with its parent, so each role can learn information available to the other.
+
+```sh
+export GENERAL_ROOT_TOOLS=list_directory,read_file,search_files,write_file,edit_file,execute_command
+export GENERAL_CHILD_TOOLS=list_directory,read_file,search_files
+AGENT_PROFILE=openrouter AGENT_TOOLS=none npm run agent:worker
+```
+
+Try “Create notes/title.txt containing Sunrise. Ask a helper to verify the contents. Then run `wc -c notes/title.txt` and report both results.”
+
+Each root session and its helpers share one PostgreSQL workspace across turns. Use relative paths up to 180 characters with letters, digits, spaces, dots, underscores, slashes and hyphens. A workspace holds up to 64 UTF-8 text files of 16 KiB each. File contents and tool results can enter model context. Even without `read_file`, a role can test for text with `search_files` or infer matches by attempting `edit_file` at a known version.
+
+| Grant | Behavior |
+| --- | --- |
+| `list_directory` | List immediate entries. Omit `path` for the workspace root. |
+| `read_file` | Read up to 4,096 characters at a time. Pass `nextOffset` back as `offset` to continue. |
+| `search_files` | Find paths containing a case-sensitive literal `query`. |
+| `write_file` | Create with `path` and `content`. Supply the current `expectedVersion` to replace a file. |
+| `edit_file` | Replace a unique literal `oldText` with `newText` at `expectedVersion`. |
+| `execute_command` | Run a virtual Bash subset on a disposable copy. The same role must have `read_file`. |
+
+The shell uses just-bash in a separate Node process with an in-memory filesystem, a three-second deadline and up to 8,192 characters per output stream. It supports pipelines and redirection within the command. It has no host shell, credentials, network tools or persistent writes. Save lasting changes with the file tools. The process limits reduce risk. Use OS isolation for deployments that require a hardened sandbox for hostile workloads.
+
+To enable `web_search`, select a provider explicitly and grant access to each intended role. This example gives search only to helpers.
+
+```sh
+GENERAL_WEB_SEARCH_PROVIDER=wiby GENERAL_CHILD_TOOLS=web_search AGENT_PROFILE=openrouter AGENT_TOOLS=none npm run agent:worker
+```
+
+[Wiby](https://wiby.me/) offers keyless search of a smaller index of classic websites. Include a link to Wiby when presenting its results. For [Marginalia Search](https://about.marginalia-search.com/article/api/), set `GENERAL_WEB_SEARCH_PROVIDER=marginalia` and supply `MARGINALIA_API_KEY` in the worker environment. Respect provider terms, licensing and quotas. Search returns up to five untrusted snippets and source URLs. It sends the model's query to the selected provider over HTTPS. Combining search and workspace access can disclose file contents through queries, including through delegation. Grant search only for work suitable for public queries.
+
 ### Delegate general tasks
 
-On an existing pilot database, run the pending migrations through `20261227000300_agent_general_children.sql` before starting the new worker. The migration keeps each existing reviewer's document grant. A general helper has a null scope and no document access.
+On an existing pilot database, run the pending migrations through `20261227000400_agent_workspace.sql` before starting the new worker. The migrations keep each existing reviewer's document grant. A general helper has a null scope and no document access.
 
 Try “Ask a helper to suggest a title for a story about a lighthouse. Return its suggestion.” In the same session, ask “Send the same helper a message to shorten its title. Return its new result.” The parent can use these tools.
 

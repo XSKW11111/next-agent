@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { z } from "zod";
+import { configuredGeneralAgent } from "./general-tools";
 import { generalAgent } from "./general";
 import { defineTool } from "../harness/tool-registry";
 import { admit, createSession, events } from "../harness/store";
@@ -41,11 +42,46 @@ describe.skipIf(!connectionString)("general tools", () => {
     await pool.query(await readFile("supabase/migrations/20261227000050_agent_budget.sql", "utf8"));
     await pool.query(await readFile("supabase/migrations/20261227000100_agent_children.sql", "utf8"));
     await pool.query(await readFile("supabase/migrations/20261227000300_agent_general_children.sql", "utf8"));
+    await pool.query(await readFile("supabase/migrations/20261227000400_agent_workspace.sql", "utf8"));
   });
   afterAll(async () => {
     await pool.query("drop schema " + schema + " cascade");
     await pool.end();
   });
+  it("shares a committed file with a read-only helper and denies its attempted write", async () => {
+    const { sessionId } = await start("Save a title and ask a helper to read it.");
+    const path = "title.txt";
+    const call = (name: string, args: unknown) =>
+      reply("", [{ id: crypto.randomUUID(), name, arguments: JSON.stringify(args) }]);
+    const observations: string[] = [];
+    const agent = configuredGeneralAgent(async ({ messages, tools }) => {
+      const last = messages.at(-1);
+      const names = tools.map((tool) => tool.name);
+      if (!names.includes("run_agent")) {
+        expect(names).toEqual(["read_file"]);
+        if (last?.role === "user") return call("write_file", { path, content: "Changed", expectedVersion: 1 });
+        if (last?.role !== "tool") throw Error("Expected file receipt");
+        observations.push(last.content);
+        if (last.content.includes("tool not allowed")) return call("read_file", { path });
+        return reply("Sunrise");
+      }
+      expect(names).toContain("write_file");
+      expect(names).not.toContain("read_file");
+      if (last?.role === "user") return call("write_file", { path, content: "Sunrise" });
+      if (last?.role === "tool") {
+        const result = JSON.parse(last.content);
+        if (result.version === 1) return call("run_agent", { task: "Check the title." });
+        if (result.requestId) return call("wait_agent", { requestId: result.requestId });
+      }
+      return reply("Checked");
+    }, pool, { GENERAL_ROOT_TOOLS: "write_file", GENERAL_CHILD_TOOLS: "read_file" });
+    await drain(agent);
+    expect(observations).toHaveLength(2);
+    expect(observations[0]).toContain("tool not allowed");
+    expect(JSON.parse(observations[1] ?? "")).toMatchObject({ content: "Sunrise", version: 1 });
+    expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe("Checked");
+  });
+
   it("pages older expired helpers without promoting their instructions into the system prompt", async () => {
     const { sessionId } = await start("Find an older helper.");
     const ids = Array.from({ length: 9 }, () => crypto.randomUUID());
