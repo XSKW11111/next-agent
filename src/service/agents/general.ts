@@ -131,7 +131,6 @@ export function generalAgent(
   const extension: Extension = {
     history: {
       async childCheckpoint(db, lease) {
-        if (policy) return undefined;
         const previous = await priorFindings(db, lease);
         if (!previous) return undefined;
         return { role: "runtime", content: JSON.stringify({ kind: "child.previous", ...previous }) };

@@ -43,9 +43,15 @@ export async function closeChild(db: PoolClient, lease: Lease, childId: string) 
 
 export async function priorFindings(db: PoolClient, lease: Lease) {
   const result = await db.query(
-    `select summary,evidence from agent_requests r join agent_turns t on t.id=r.child_turn
- where r.child_id=$1 and r.outcome='completed' and t.status='done'
- order by t.position desc limit 1`,
+    // The assignment itself may contain a parent's file observations. Check
+    // provenance on the latest result before exposing any text or references.
+    `select summary,evidence from (
+       select r.summary,r.evidence,t.state as child_state,p.state as parent_state
+       from agent_requests r join agent_turns t on t.id=r.child_turn
+       join agent_turns p on p.session_id=r.root_id and p.id=r.parent_turn
+       where r.child_id=$1 and r.outcome='completed' and t.status='done'
+       order by t.position desc limit 1
+     ) latest where not (child_state ? 'workspaceBinding' or parent_state ? 'workspaceBinding')`,
     [lease.session_id],
   );
   const previous = z

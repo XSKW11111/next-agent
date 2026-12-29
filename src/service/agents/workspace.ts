@@ -38,7 +38,10 @@ const catalog = [
     input: z.strictObject({ path, expectedRevision: revision, oldText: payload.min(1), newText: payload }),
   },
 ];
-const refusal = { text: '{"error":"denied"}', evidenceRefs: [] };
+const refusal = {
+  text: JSON.stringify({ error: "denied", existence: "unknown", reason: "undisclosed" }),
+  evidenceRefs: [],
+};
 const target = z.object({ path: relative.optional(), expectedRevision: revision.optional() });
 
 export async function recordIntent({ db, lease, operation }: ToolContext, policy: Workspace, grant: Scope) {
@@ -112,7 +115,7 @@ export function workspaceTools(policy: Workspace): RegisteredTool[] {
          where operation_id=$1 and epoch=$4 and (outcome is null or outcome='outcome_unknown')`,
         [operation.operationId, receipt.error ?? "success", receipt.revision, lease.epoch],
       );
-      if (!await check()) return refusal;
+      if (!await check() || receipt.error === "denied") return refusal;
       const { image, ...metadata } = result;
       const preview = image ? z.object({ data: z.base64() }).parse(image).data : undefined;
       return { text: JSON.stringify(metadata), ...(preview ? { preview } : {}), evidenceRefs: receipt.error ? [] : [operation.operationId] };
