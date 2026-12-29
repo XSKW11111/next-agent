@@ -42,6 +42,11 @@ export async function drainInputs(db: PoolClient, lease: Lease, state: RunState,
     if (prior?.status === "done") {
       const history = runtime.extension?.history;
       const previous = (history?.checkpoint ?? runSchema).parse(prior.state);
+      if (previous.workspaceBinding && !await runtime.extension?.allowContext?.(db, lease, previous)) {
+        // Derived summaries and assistant answers can disclose the same data as a file receipt.
+        previous.history = [];
+        previous.pendingAction = undefined;
+      } else state.workspaceBinding = previous.workspaceBinding;
       const action = previous.pendingAction;
       if (
         !previous.failed &&
@@ -55,7 +60,7 @@ export async function drainInputs(db: PoolClient, lease: Lease, state: RunState,
       state.previousTurnFailed = previous.failed;
       const receipts = history?.carry?.(previous, state) ?? [];
       state.history = history?.prior?.(previous) ?? history?.visible?.(previous) ?? previous.history;
-      if (previous.failed || previous.delegations.length) {
+      if (previous.history.length && (previous.failed || previous.delegations.length)) {
         const retained = previous.history
           .slice(previous.turnStart)
           .filter(

@@ -44,6 +44,8 @@ function supersede(state: RunState, batch: Batch) {
 
 function observe(state: RunState, batch: Batch, operation: Entry, observation: Observation): Effect {
   complete(operation, observation.text);
+  if (observation.preview)
+    state.pendingPreview = { toolCallId: operation.call.id, data: observation.preview };
   if (observation.evidenceRefs.length && !reservedCall(state, operation.call.id))
     state.evidence[operation.call.id] = observation.evidenceRefs;
   if (batch.operations.every((operation) => operation.status === "done")) pair(state, batch);
@@ -182,6 +184,7 @@ async function prepare(
     return again;
   }
   if (
+    (runtime.extension?.allowContext && !await runtime.extension.allowContext(db, lease, state)) ||
     book.shared.exhausted ||
     state.error ||
     Date.now() - state.startedAt >= budget.durationMs ||
@@ -246,7 +249,10 @@ async function prepare(
     state.delegatedStep = true;
   } else state.remainingSpend -= book.shared.reservation;
   state.reserved = book.shared.reservation;
-  send({ kind: "generate", request, inputSeq: lease.input_seq, goalVersion: lease.goal_version });
+  const preview = state.pendingPreview;
+  const visible = preview && request.messages.some((message) =>
+    message.role === "tool" && message.toolCallId === preview.toolCallId);
+  send({ kind: "generate", request: visible ? { ...request, previews: [preview] } : request, inputSeq: lease.input_seq, goalVersion: lease.goal_version });
   return { kind: "hold" };
 }
 
@@ -349,6 +355,7 @@ async function perform(pool: Pool, lease: Lease, runtime: Runtime, job: External
   await checkpoint(pool, lease, runtime, async (db, current, state, book) => {
     if (job.kind === "generate") {
       if (decision) {
+        state.pendingPreview = undefined;
         saveDecision(state, current, job.inputSeq, job.goalVersion, decision, Date.now() - started);
         if (!state.journal.at(-1)?.superseded && decision.message.toolCalls.length) {
           await publish(db, current.session_id, current.id, "progress", "Reviewing evidence");

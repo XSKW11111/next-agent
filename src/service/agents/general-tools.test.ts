@@ -16,11 +16,13 @@ it.each([
   expect(() => configuredGeneralAgent(decide, pool, env)).toThrow();
 });
 
-it("accepts role-local file reads and a separately configured search grant", () => {
-  const runtime = configuredGeneralAgent(decide, pool, {
-    GENERAL_ROOT_TOOLS: "read_file, execute_command",
-    GENERAL_CHILD_TOOLS: "web_search",
-    GENERAL_WEB_SEARCH_PROVIDER: "wiby",
-  });
+it.each(["glob", "grep", "read_file", "read_image", "write_file", "edit_file"])(
+  "requires an operator binding for %s", (name) => {
+    expect(() => configuredGeneralAgent(decide, pool, { GENERAL_ROOT_TOOLS: name })).toThrow();
+  },
+);
+
+it("grants disposable shell access independently of host file access", () => {
+  const runtime = configuredGeneralAgent(decide, pool, { GENERAL_ROOT_TOOLS: "execute_command" });
   expect(runtime.decide).toBe(decide);
 });

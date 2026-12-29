@@ -75,6 +75,8 @@ export const runSchema = z.strictObject({
   previousTurnFailed: z.boolean().default(false),
   goalStart: z.int().nonnegative().optional(),
   turnStart: z.int().nonnegative().default(0),
+  workspaceBinding: z.string().optional(),
+  pendingPreview: z.object({ toolCallId: z.string(), data: z.base64().max(700000) }).optional(),
   history: z.array(modelMessageSchema).default([]),
   plan: planSchema.optional(),
   goalVersion: z.int().positive().default(1),

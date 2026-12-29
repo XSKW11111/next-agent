@@ -1,3 +1,4 @@
+import { mkdtempSync, rmSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
@@ -42,21 +43,29 @@ describe.skipIf(!connectionString)("general tools", () => {
     await pool.query(await readFile("supabase/migrations/20261227000050_agent_budget.sql", "utf8"));
     await pool.query(await readFile("supabase/migrations/20261227000100_agent_children.sql", "utf8"));
     await pool.query(await readFile("supabase/migrations/20261227000300_agent_general_children.sql", "utf8"));
-    await pool.query(await readFile("supabase/migrations/20261227000400_agent_workspace.sql", "utf8"));
+    await pool.query(await readFile("supabase/migrations/20261227000500_workspace_mcp.sql", "utf8"));
   });
   afterAll(async () => {
     await pool.query("drop schema " + schema + " cascade");
     await pool.end();
   });
-  it("shares a committed file with a read-only helper and denies its attempted write", async () => {
+  it.skipIf(!process.env.GENERAL_WORKSPACE_PYTHON)("shares a committed file with a read-only helper and denies its attempted write", async () => {
+    const root = mkdtempSync("/private/tmp/agent-root-");
+    const state = mkdtempSync("/private/tmp/agent-state-");
     const { sessionId } = await start("Save a title and ask a helper to read it.");
     const path = "title.txt";
     const call = (name: string, args: unknown) =>
       reply("", [{ id: crypto.randomUUID(), name, arguments: JSON.stringify(args) }]);
     const observations: string[] = [];
+    let revoked = false;
     const agent = configuredGeneralAgent(async ({ messages, tools }) => {
       const last = messages.at(-1);
       const names = tools.map((tool) => tool.name);
+      if (revoked) {
+        expect(names).not.toContain("read_file");
+        expect(JSON.stringify(messages)).not.toContain("Sunrise");
+        return reply("No access");
+      }
       if (!names.includes("run_agent")) {
         expect(names).toEqual(["read_file"]);
         if (last?.role === "user") return call("write_file", { path, content: "Changed", expectedVersion: 1 });
@@ -66,20 +75,33 @@ describe.skipIf(!connectionString)("general tools", () => {
         return reply("Sunrise");
       }
       expect(names).toContain("write_file");
-      expect(names).not.toContain("read_file");
+      expect(names).toContain("read_file");
       if (last?.role === "user") return call("write_file", { path, content: "Sunrise" });
       if (last?.role === "tool") {
         const result = JSON.parse(last.content);
-        if (result.version === 1) return call("run_agent", { task: "Check the title." });
+        if (result.revision) return call("run_agent", { task: "Check the title.", workspace: { path: "", tools: ["read_file"] } });
         if (result.requestId) return call("wait_agent", { requestId: result.requestId });
       }
       return reply("Checked");
-    }, pool, { GENERAL_ROOT_TOOLS: "write_file", GENERAL_CHILD_TOOLS: "read_file" });
-    await drain(agent);
+    }, pool, { GENERAL_ROOT_TOOLS: "write_file,read_file", GENERAL_CHILD_TOOLS: "read_file",
+      GENERAL_WORKSPACE_ROOT: root, GENERAL_WORKSPACE_STATE: state,
+      GENERAL_WORKSPACE_SESSION: sessionId, GENERAL_WORKSPACE_OWNER: owner,
+      GENERAL_WORKSPACE_PYTHON: process.env.GENERAL_WORKSPACE_PYTHON });
+    try {
+      await drain(agent);
+      expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe("Checked");
+      await pool.query("update agent_workspace_bindings set revoked_at=now() where root_id=$1", [sessionId]);
+      revoked = true;
+      await admit(pool, owner, { sessionId, lane: "next-turn", requestId: crypto.randomUUID(), text: "Check again." });
+      await drain(agent);
+    } finally {
+      rmSync(root, { recursive: true });
+      rmSync(state, { recursive: true });
+    }
     expect(observations).toHaveLength(2);
     expect(observations[0]).toContain("tool not allowed");
-    expect(JSON.parse(observations[1] ?? "")).toMatchObject({ content: "Sunrise", version: 1 });
-    expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe("Checked");
+    expect(JSON.parse(observations[1] ?? "")).toMatchObject({ content: "Sunrise", revision: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe("No access");
   });
 
   it("pages older expired helpers without promoting their instructions into the system prompt", async () => {

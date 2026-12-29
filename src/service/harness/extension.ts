@@ -8,10 +8,12 @@ import type { Effect, Lease } from "./store";
 export type Observation = {
   text: string;
   evidenceRefs: string[];
+  preview?: string;
   parkFor?: string;
 };
 
 export type Extension = {
+  allowContext?(db: PoolClient, lease: Lease, state: RunState): Promise<boolean>;
   planning?: PlanningPolicy;
   history?: HistoryPolicy;
   sweep?(pool: Pool): Promise<void>;

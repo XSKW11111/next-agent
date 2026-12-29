@@ -35,6 +35,7 @@ export type ModelTool = {
 };
 
 export type ModelRequest = {
+  readonly previews?: readonly { toolCallId: string; data: string }[];
   readonly turnStart?: number;
   readonly messages: readonly ModelMessage[];
   readonly tools: readonly ModelTool[];

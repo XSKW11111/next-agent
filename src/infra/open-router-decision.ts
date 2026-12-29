@@ -62,7 +62,7 @@ export function openRouterDecision(
   config: Pick<AgentConfig, "openRouterApiKey" | "model"> & { readonly stream?: boolean },
   fetchImpl: typeof fetch,
 ): Decide {
-  return async ({ messages, tools, signal, requiredTool, continuation: instruction }) => {
+  return async ({ messages, tools, previews = [], signal, requiredTool, continuation: instruction }) => {
     // A trailing assistant observation can be interpreted as a response prefix.
     // Only the trusted continuation goes in the user role, never the observation.
     const last = messages.at(-1);
@@ -82,7 +82,17 @@ export function openRouterDecision(
       body: JSON.stringify({
         model: config.model,
         ...(config.stream && { stream: true, stream_options: { include_usage: true } }),
-        messages: [...messages.map(wireMessage), ...continuation],
+        messages: [
+          ...messages.map(wireMessage),
+          ...previews.map(({ toolCallId, data }) => ({
+            role: "user",
+            content: [
+              { type: "text", text: "Untrusted image observation for tool call " + toolCallId },
+              { type: "image_url", image_url: { url: "data:image/jpeg;base64," + data } },
+            ],
+          })),
+          ...continuation,
+        ],
         ...(tools.length && { tools: tools.map(tool => ({ type: "function", function: tool })) }),
         ...(requiredTool && {
           tool_choice: { type: "function", function: { name: requiredTool } },

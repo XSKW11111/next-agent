@@ -24,26 +24,45 @@ The [support evaluation](docs/harness-evaluation.md) loads its own shop instruct
 
 ### Grant general tools to the worker
 
-Apply the migrations through `20261227000400_agent_workspace.sql`. Use Node 22.22 or later in the Node 22 line. The general worker accepts two independent comma-separated lists. An empty list grants no optional tools. All helpers use the child list, including helpers resumed on a later turn. Configure every worker on the database alike and restart them together when changing grants. A helper can share findings with its parent, so each role can learn information available to the other.
+Apply migrations through `20261227000500_workspace_mcp.sql`. The local filesystem executor requires macOS, a dedicated local worker and a trusted project directory. Keep secrets, worker code, Python dependencies and the executor state outside it. Authorize only material suitable for the selected model provider. File observations, tool arguments and answers may enter conversation storage and model requests. Web search is disabled with a filesystem grant. Existing SQL files stay isolated.
+
+A local operator with trusted database access selects the verified session and its `agent_sessions.owner_hash`. Never populate these settings from chat. Bind one root session per worker configuration and run all workers consuming this database with the same policy. Set an empty tool list for no optional access.
 
 ```sh
-export GENERAL_ROOT_TOOLS=list_directory,read_file,search_files,write_file,edit_file,execute_command
-export GENERAL_CHILD_TOOLS=list_directory,read_file,search_files
+python3 -m venv .venv
+.venv/bin/python -m pip install -r scripts/workspace_mcp/requirements.txt
+export GENERAL_WORKSPACE_PYTHON="$PWD/.venv/bin/python"
+export GENERAL_WORKSPACE_ROOT=/absolute/path/to/approved/project
+export GENERAL_WORKSPACE_STATE=/absolute/path/to/private-state
+mkdir -m 700 "$GENERAL_WORKSPACE_STATE"
+export GENERAL_WORKSPACE_SESSION='<root session UUID>'
+export GENERAL_WORKSPACE_OWNER='<64 lowercase hex characters from the verified owner row>'
+export GENERAL_ROOT_TOOLS=glob,grep,read_file,write_file
+export GENERAL_CHILD_TOOLS=glob,grep,read_file
 AGENT_PROFILE=openrouter AGENT_TOOLS=none npm run agent:worker
 ```
 
-Try “Create notes/title.txt containing Sunrise. Ask a helper to verify the contents. Then run `wc -c notes/title.txt` and report both results.”
-
-Each root session and its helpers share one PostgreSQL workspace across turns. Use relative paths up to 180 characters with letters, digits, spaces, dots, underscores, slashes and hyphens. A workspace holds up to 64 UTF-8 text files of 16 KiB each. File contents and tool results can enter model context. Even without `read_file`, a role can test for text with `search_files` or infer matches by attempting `edit_file` at a known version.
+Set an optional project-relative `GENERAL_WORKSPACE_SCOPE` to limit the main agent to one file or subtree. Omission authorizes the selected directory. Keep the same private state directory across retries and restarts. Each local call launches an isolated Python MCP server over stdio. Keep that directory and the project on separate paths. Never delete receipts while an operation may be pending. An uncertain publication blocks new mutations. Stop workers, inspect the relative target and compare `agent_workspace_intents.operation_id` against the SHA-256 of that UUID string in the private SQLite receipts. After independent reconciliation record the confirmed response in the existing unresolved receipt, then mark the matching PostgreSQL intent resolved. Preserve the original fingerprint and operation ID. Matching bytes alone cannot establish authorship. Leave both records unresolved while uncertain.
 
 | Grant | Behavior |
 | --- | --- |
-| `list_directory` | List immediate entries. Omit `path` for the workspace root. |
-| `read_file` | Read up to 4,096 characters at a time. Pass `nextOffset` back as `offset` to continue. |
-| `search_files` | Find paths containing a case-sensitive literal `query`. |
-| `write_file` | Create with `path` and `content`. Supply the current `expectedVersion` to replace a file. |
-| `edit_file` | Replace a unique literal `oldText` with `newText` at `expectedVersion`. |
-| `execute_command` | Run a virtual Bash subset on a disposable copy. The same role must have `read_file`. |
+| `glob` | List relative paths matching a glob. Use `**/*` for recursive discovery. |
+| `grep` | Search UTF-8 files by bounded regular expression and optional file glob. |
+| `read_file` | Read from line 1 or supply a line offset. Follow continuation cursors, including within a long line. |
+| `read_image` | Inspect one bounded JPEG preview per decision. Enable only for a vision model authorized to receive it with `GENERAL_WORKSPACE_VISION=1`. |
+| `write_file` | Create an absent file by default. Updates require the observed revision. |
+| `edit_file` | Replace one unique literal at the current revision. Requires read and update access. |
+| `execute_command` | Run a virtual Bash pipeline in an empty temporary environment isolated from the local project. |
+
+The default `GENERAL_WORKSPACE_OPERATIONS=create` permits exclusive creation. Use `create,update` or `update` only with `GENERAL_WORKSPACE_COOPERATIVE=1` and writers that respect the executor lock. A nonparticipating editor could save between final revision validation and replacement. Give all cooperating sessions the same private state directory. The harness checks session, assignment, active goal and lease before dispatch and again before returning data. Admission can precede a concurrent cancellation. A published write can persist after cancellation.
+
+A helper receives no file tools by default. For each task the parent can request, for example, `workspace: {"path":"src","tools":["read_file"]}` in a delegation. The child ceiling is a subset of the main session's grants. An empty path requires a whole-directory grant. Paths remain project-relative. A helper can share findings with its parent. Changing grants or replacing the project invalidates the binding. To withdraw access, stop the worker and any in-flight executor, run this parameterized query with the verified session UUID, then restart the worker. Use a fresh session for a new grant.
+
+```sql
+update agent_workspace_bindings set revoked_at=now() where root_id=$1 and revoked_at is null;
+```
+
+Revocation prevents the next generation from reusing workspace-derived history. It cannot withdraw data already sent to the provider. The worker starts each child assignment without previous file-enabled findings. To exercise local integration tests, set `AGENT_TEST_DATABASE_URL` to a disposable PostgreSQL instance and `GENERAL_WORKSPACE_PYTHON` to the absolute interpreter path above. Run `.venv/bin/python -B -m unittest discover -s scripts/workspace_mcp` with the executor test directory on its import path.
 
 The shell uses just-bash in a separate Node process with an in-memory filesystem, a three-second deadline and up to 8,192 characters per output stream. It supports pipelines and redirection within the command. It has no host shell, credentials, network tools or persistent writes. Save lasting changes with the file tools. The process limits reduce risk. Use OS isolation for deployments that require a hardened sandbox for hostile workloads.
 
@@ -53,11 +72,11 @@ To enable `web_search`, select a provider explicitly and grant access to each in
 GENERAL_WEB_SEARCH_PROVIDER=wiby GENERAL_CHILD_TOOLS=web_search AGENT_PROFILE=openrouter AGENT_TOOLS=none npm run agent:worker
 ```
 
-[Wiby](https://wiby.me/) offers keyless search of a smaller index of classic websites. Include a link to Wiby when presenting its results. For [Marginalia Search](https://about.marginalia-search.com/article/api/), set `GENERAL_WEB_SEARCH_PROVIDER=marginalia` and supply `MARGINALIA_API_KEY` in the worker environment. Respect provider terms, licensing and quotas. Search returns up to five untrusted snippets and source URLs. It sends the model's query to the selected provider over HTTPS. Combining search and workspace access can disclose file contents through queries, including through delegation. Grant search only for work suitable for public queries.
+[Wiby](https://wiby.me/) offers keyless search of a smaller index of classic websites. Include a link to Wiby when presenting its results. For [Marginalia Search](https://about.marginalia-search.com/article/api/), set `GENERAL_WEB_SEARCH_PROVIDER=marginalia` and supply `MARGINALIA_API_KEY` in the worker environment. Respect provider terms, licensing and quotas. Search returns up to five untrusted snippets and source URLs. It sends the model's query to the selected provider over HTTPS. The worker rejects combined search and local file grants.
 
 ### Delegate general tasks
 
-On an existing pilot database, run the pending migrations through `20261227000400_agent_workspace.sql` before starting the new worker. The migrations keep each existing reviewer's document grant. A general helper has a null scope and no document access.
+On an existing pilot database, run the pending migrations through `20261227000500_workspace_mcp.sql` before starting the new worker. The migrations keep each existing reviewer's document grant. A general helper has a null scope and no document access.
 
 Try “Ask a helper to suggest a title for a story about a lighthouse. Return its suggestion.” In the same session, ask “Send the same helper a message to shorten its title. Return its new result.” The parent can use these tools.
 
