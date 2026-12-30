@@ -7,7 +7,7 @@ import type { Lease } from "../harness/store";
 
 export const names = z.enum(["glob", "grep", "read_file", "read_image", "write_file", "edit_file"]);
 export const relative = z.string().max(1024).refine((path) =>
-  !path || path.split("/").every((part) => part && part !== "." && part !== ".." && !/[\\\x00-\x1f]/.test(part)),
+  !path || path.split("/").every((part) => part && part !== "." && part !== ".." && part !== "~" && !part.includes(":") && !/[\\\x00-\x1f]/.test(part)),
 );
 export const delegation = z.strictObject({
   path: relative,
@@ -23,6 +23,7 @@ export function digest(value: unknown) {
 }
 
 export function provision(env: Readonly<Record<string, string | undefined>>, root: Set<string>, child: Set<string>) {
+  if (process.platform !== "darwin") throw Error("Local filesystem MCP requires macOS");
   const directory = realpathSync(absolute.parse(env.GENERAL_WORKSPACE_ROOT));
   const state = realpathSync(absolute.parse(env.GENERAL_WORKSPACE_STATE));
   const python = absolute.parse(env.GENERAL_WORKSPACE_PYTHON ?? resolve(".venv/bin/python"));
@@ -36,6 +37,7 @@ export function provision(env: Readonly<Record<string, string | undefined>>, roo
   if (!identity.isDirectory() || directory === "/" || state === directory || state.startsWith(directory + "/"))
     throw Error("Use a project directory and a separate private MCP state directory");
   const policy = {
+    executorPlatform: process.platform,
     owner: z.string().regex(/^[0-9a-f]{64}$/).parse(env.GENERAL_WORKSPACE_OWNER),
     session: z.uuid().parse(env.GENERAL_WORKSPACE_SESSION),
     stateDev: String(stateIdentity.dev), stateIno: String(stateIdentity.ino),

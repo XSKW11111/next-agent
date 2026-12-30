@@ -42,6 +42,8 @@ export GENERAL_CHILD_TOOLS=glob,grep,read_file
 AGENT_PROFILE=openrouter AGENT_TOOLS=none npm run agent:worker
 ```
 
+Use [workspace-relative paths](docs/specs/general-agent-filesystem.md#workspace-references-across-hosts) such as `src/config.ts`. Moving a project or changing executor platforms requires a fresh authorized session. Local Linux and Windows execution is unsupported. The platform binding invalidates grants issued by earlier builds without it.
+
 Set an optional project-relative `GENERAL_WORKSPACE_SCOPE` to limit the main agent to one file or subtree. Omission authorizes the selected directory. Keep the same private state directory across retries and restarts. Each local call launches an isolated Python MCP server over stdio. Keep that directory and the project on separate paths. Never delete receipts while an operation may be pending. An uncertain publication blocks new mutations. Stop workers, inspect the relative target and compare `agent_workspace_intents.operation_id` against the SHA-256 of that UUID string in the private SQLite receipts. After independent reconciliation record the confirmed response in the existing unresolved receipt, then mark the matching PostgreSQL intent resolved. Preserve the original fingerprint and operation ID. Matching bytes alone cannot establish authorship. Leave both records unresolved while uncertain.
 
 | Grant | Behavior |

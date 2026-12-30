@@ -90,7 +90,7 @@ class ExecutorTest(unittest.TestCase):
         (self.root / "alias").symlink_to(self.file)
         (self.root / "ok").mkdir()
         os.link(self.file, self.root / "hard")
-        for path in ("link/new", "alias", "hard", ".git/config", ".ENV.local", "../foo",
+        for path in ("link/new", "alias", "hard", "~/notes", "C:/notes", "C:notes", ".git/config", ".ENV.local", "../foo",
                      str(self.base / "new"), "ok//example", "ok/../foo"):
             with self.subTest(path=path):
                 self.config["operationId"] = path

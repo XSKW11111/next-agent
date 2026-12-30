@@ -18,6 +18,12 @@ Start with one active workspace per main session. A local worker calls the files
 
 Opening a workspace does not import its contents into SQL. Each read accesses the current file on disk. A cached listing or an earlier tool result describes one observation and can become stale.
 
+## Workspace references across hosts
+
+Use slash-separated paths relative to the authorized directory in tool arguments, observations and saved references. Keep host-specific absolute roots in trusted configuration. Preserve case and Unicode spelling exactly. Reject drive prefixes, UNC paths, home expansion, alternate streams and traversal. Treat paths quoted in conversation as untrusted text, never as a grant.
+
+Bind history, cursors and pending work to the executor platform and workspace identity. The local executor supports macOS. Refuse local filesystem provisioning on Linux and Windows until those executors implement equivalent confinement. A moved project or changed executor needs a fresh authorized session. Rediscover paths with `glob` and read the current revision before editing. Never translate an old absolute path, silently normalize a filename or replay an old write against a different root. Relative references alone cannot guarantee identical filenames on case-insensitive, normalization-sensitive or Windows filesystems.
+
 ## Grants and delegation
 
 The fields below specialize the [common grant model](general-agent-mcp.md#permission-grants) for a workspace. The worker configuration sets the maximum tools available to each role. A grant narrows that ceiling for a specific resource. With no matching grant, deny the operation.

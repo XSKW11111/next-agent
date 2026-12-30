@@ -32,7 +32,7 @@ def revision(handle):
 
 def safe_name(name):
     folded = name.casefold()
-    return (name not in ("", ".", "..") and "\\" not in name and ":" not in name
+    return (name not in ("", ".", "..", "~") and "\\" not in name and ":" not in name
             and name.isprintable() and folded not in BLOCKED
             and not folded.startswith((".env", ".next-agent-", ".git", ".ssh"))
             and not folded.endswith((".pem", ".key", ".p12", ".pfx"))
