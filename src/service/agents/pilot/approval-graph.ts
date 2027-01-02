@@ -1,6 +1,6 @@
 import { Annotation, Command, END, interrupt, MemorySaver, START, StateGraph } from "@langchain/langgraph";
 import { z } from "zod";
-import { approvalCard, approvalOutcome } from "../../domain/approval";
+import { approvalCard, approvalOutcome } from "../../../domain/approval";
 
 // This graph has a single linear thread and no delta channels. Restore its
 // latest committed tuple, including the pending interrupt, under the family

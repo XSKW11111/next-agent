@@ -3,8 +3,9 @@ import { handoffResultSchema } from "../../domain/handoff";
 import { orderLookupSchema } from "../../domain/order";
 import { productSchema } from "../../domain/product";
 import { promotionResultSchema } from "../../domain/promotion";
-import { personOffer, unmatchedOrderStreakSchema } from "../../domain/session";
-import { finalizeSupportAnswer } from "./finalize-support-answer";
+import { unmatchedOrderStreakSchema } from "../../domain/session";
+import { finalizeSupportAnswer, isUnsafeSentence, outageSentence } from "./finalize-support-answer";
+import { canOfferHandoff, validReceiptDraft } from "./support-receipts-validation";
 
 const catalogResult = z.union([
   z.object({
@@ -80,60 +81,39 @@ function receiptText(receipt: SupportReceipt): string {
   }
 }
 
-function isAction(receipt: SupportReceipt) {
-  if (receipt.kind === "service_unavailable")
-    return receipt.tool === "capture_handoff" || receipt.tool === "claim_early_risers";
-  return receipt.kind === "handoff_proposed" || receipt.kind === "promotion_eligible" ||
-    receipt.kind === "promotion_ineligible";
-}
-
-function restoreOrderLabels(draft: string, receipts: readonly SupportReceipt[]) {
-  const orders = receipts.flatMap((row) => row.kind === "orders_found" ? row.orders : []);
-  if (!orders.length) return draft;
-  return draft.split(/(?<=[.!?])\s+/).map((sentence) => {
-    const references = sentence.match(/#[\w-]+/g);
-    for (const { orderNumber, status } of orders) {
-      if (!references?.includes(orderNumber) || !/^[a-z]+(?:-[a-z]+)+$/i.test(status)) continue;
-      const spelling = new RegExp("\\b" + status.replaceAll("-", " ") + "\\b", "gi");
-      sentence = sentence.replace(spelling, status);
-    }
-    return sentence;
-  }).join(" ");
-}
-
 export function publishSupportReceipts(toolPayloads: readonly SupportReceipt[]) {
   if (!toolPayloads.length) return "No action was taken.";
   const facts = new Set(toolPayloads.map(receiptText));
-  const lastLookup = toolPayloads
-    .filter((row) => row.kind === "orders_found" || row.kind === "order_not_found")
-    .at(-1);
-  if (
-    lastLookup?.kind === "order_not_found" &&
-    lastLookup.handoff_eligible &&
-    lastLookup.unmatched_order_count !== undefined &&
-    personOffer(lastLookup.unmatched_order_count).kind === "person_offer" &&
-    !toolPayloads.some((row) => row.kind === "handoff_proposed")
-  ) facts.add("You can ask for help from a person.");
+  if (canOfferHandoff(toolPayloads)) facts.add("You can ask for help from a person.");
   return finalizeSupportAnswer({ draft: [...facts].join(" "), toolPayloads });
 }
 
-function describesAction(draft: string) {
-  return draft.split(/(?<=[.!?])\s+/).some((sentence) => {
-    const proposal = /\b(?:case|ticket|handoff|escalation|request)\b/i.test(sentence);
-    const promotion = /\b(?:early risers|promotion|discount|code)\b/i.test(sentence);
-    if (/\bescalated\b/i.test(sentence)) return true;
-    if (proposal && /\b(?:opened|is open|created|filed|raised|submitted|proposed|confirmed|sent|pending)\b/i.test(sentence))
-      return true;
-    return promotion && /\b(?:applied|issued|claimed|redeemed|activated|granted)\b/i.test(sentence);
-  });
+export function reviewSupportAnswer(
+  draft: string,
+  receipts: readonly SupportReceipt[],
+  authorizedOrderNumbers: readonly string[] = [],
+) {
+  const accepted = { text: draft, kind: "accepted", reason: "validated" } as const;
+  if (receipts.some((receipt) => receipt.kind === "service_unavailable")) {
+    if (draft === outageSentence && receipts.every((receipt) => receipt.kind === "service_unavailable"))
+      return accepted;
+    return { text: publishSupportReceipts(receipts), kind: "fallback", reason: "service_unavailable" } as const;
+  }
+  if (!isUnsafeSentence(draft, receipts) && validReceiptDraft(draft, receipts, authorizedOrderNumbers)) return accepted;
+  // Only retain separable safe prose for a catalog read. A partial action
+  // description can reverse the meaning of the verified result.
+  if (receipts.length && receipts.every((row) => row.kind === "products_found")) {
+    const kept = draft.split(/(?<=[.!?])\s+/).filter((line) => !isUnsafeSentence(line, receipts)).join(" ");
+    if (kept && validReceiptDraft(kept, receipts, authorizedOrderNumbers))
+      return { text: kept, kind: "corrected", reason: "unsafe_sentence" } as const;
+  }
+  return {
+    text: publishSupportReceipts(receipts),
+    kind: "fallback",
+    reason: receipts.length ? "unverified_receipt" : "unverified_claim",
+  } as const;
 }
 
-export function publishSupportAnswer(draft: string, toolPayloads: readonly SupportReceipt[]) {
-  // A mixed draft can claim success anywhere, including in a sentence about a read.
-  // Publish the validated facts together without trusting any fragment of that draft.
-  if (toolPayloads.some((row) => isAction(row) || row.kind === "order_not_found"))
-    return publishSupportReceipts(toolPayloads);
-  const text = finalizeSupportAnswer({ draft: restoreOrderLabels(draft, toolPayloads), toolPayloads });
-  if (describesAction(text)) return publishSupportReceipts(toolPayloads);
-  return text;
+export function publishSupportAnswer(draft: string, receipts: readonly SupportReceipt[]) {
+  return reviewSupportAnswer(draft, receipts).text;
 }

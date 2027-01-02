@@ -4,14 +4,14 @@ import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { withApprovals, decideApproval, recoverApproval } from "./approvals";
-import { runStep } from "./driver";
+import { runStep } from "../../harness/driver";
 import { documents } from "./documents";
 import { children } from "./children";
-import { admit, createSession, events } from "./store";
-import { closeSession } from "./child-directory";
-import { approvalCard } from "../../domain/approval";
+import { admit, createSession, events } from "../../harness/store";
+import { closeSession } from "../../harness/child-directory";
+import { approvalCard } from "../../../domain/approval";
 import { recordedReview, handoffPrompt } from "./recorded-review";
-import type { Runtime } from "./extension";
+import type { Runtime } from "../../harness/extension";
 
 const schema = "approval_" + crypto.randomUUID().replaceAll("-", "");
 const connectionString = process.env.AGENT_TEST_DATABASE_URL;
@@ -188,6 +188,23 @@ describe.skipIf(!connectionString)("synthetic approval recovery", () => {
       [card.turnId],
     );
     expect(saved.rows).toEqual([{ proposal: content, published: "Synthetic handoff: confirmed." }]);
+  });
+
+  it.each([
+    ["The simulated handoff was confirmed.", "The simulated handoff was confirmed.", "accepted"],
+    ["Your payment has been refunded.", "Synthetic handoff: confirmed.", "fallback"],
+    ["The simulated handoff was declined.", "Synthetic handoff: confirmed.", "fallback"],
+    ["Two plus two is four. Your refund was issued.", "Synthetic handoff: confirmed.\n\nTwo plus two is four.", "corrected"],
+  ])("validates simulated outcomes before publishing %s", async (content, expected, kind) => {
+    const { sessionId, card } = await propose();
+    await decideApproval(pool, owner, sessionId, { ...card, decision: "approve" });
+    await drain({
+      ...worker(),
+      decide: async () => ({ message: { role: "assistant", content, toolCalls: [] } }),
+    });
+    expect((await events(pool, owner, sessionId, 0))?.at(-1)?.text).toBe(expected);
+    const saved = await pool.query("select state->'publication' as decision from agent_turns where id=$1", [card.turnId]);
+    expect(saved.rows[0].decision).toMatchObject({ kind });
   });
 
   it.each([

@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { ModelDecision, ModelRequest, Operation } from "./contracts";
 import { capabilities, context, drainInputs } from "./context";
 import type { Observation, Runtime } from "./extension";
-import { applyPlan, reviewCompletions } from "./plan";
+import { applyPlan } from "./plan";
 import { reservedCall, runSchema, type RunState } from "./state";
 import { claim, publish, transition, type Effect, type Lease } from "./store";
 
@@ -44,6 +44,8 @@ function supersede(state: RunState, batch: Batch) {
 
 function observe(state: RunState, batch: Batch, operation: Entry, observation: Observation): Effect {
   complete(operation, observation.text);
+  if (observation.preview)
+    state.pendingPreview = { toolCallId: operation.call.id, data: observation.preview };
   if (observation.evidenceRefs.length && !reservedCall(state, operation.call.id))
     state.evidence[operation.call.id] = observation.evidenceRefs;
   if (batch.operations.every((operation) => operation.status === "done")) pair(state, batch);
@@ -82,12 +84,10 @@ async function dispatch(
   if (!scope.tools.some((tool) => tool.name === call.name)) {
     const explanation = scope.explainUnavailable?.(call);
     if (explanation) return { text: explanation, evidenceRefs: [] };
-    if (call.name === "send_message" && !state.plan)
-      return reject("Create a new plan with update_plan first. Give the stage the existing reviewer's document, then send_message with that stageId.");
-    const [resolution] = reviewCompletions(state);
+    const [resolution] = runtime.extension?.planning?.completions?.(state) ?? [];
     if (resolution) {
       return reject(
-        "Tool unavailable. Check the returned review before dependent work. If satisfactory, call update_plan with " +
+        "Tool unavailable. Check the returned evidence before dependent work. If satisfactory, call update_plan with " +
           JSON.stringify(resolution),
       );
     }
@@ -100,7 +100,7 @@ async function dispatch(
   if (call.name === "update_plan") {
     if (batch.operations.length !== 1) return reject("plan change must be an isolated decision");
     operation.attempts++;
-    return { text: JSON.stringify(applyPlan(state, args)), evidenceRefs: [] };
+    return { text: JSON.stringify(applyPlan(state, args, runtime.extension?.planning)), evidenceRefs: [] };
   }
   const authorized: Operation = {
     call,
@@ -115,6 +115,11 @@ async function dispatch(
 
 async function terminal(db: PoolClient, lease: Lease, state: RunState, runtime: Runtime, effect: Effect) {
   const outcome = (await runtime.extension?.finish(db, lease, state, effect)) ?? effect;
+  if (effect.kind === "finish" && outcome.kind === "finish" && !state.publication) {
+    state.publication = effect.text === outcome.text
+      ? { kind: "accepted", reason: "unchanged" }
+      : { kind: "corrected", reason: "application" };
+  }
   if (outcome.kind === "fail") state.failed = true;
   if (outcome.kind === "finish" || outcome.kind === "fail")
     state.history.push({
@@ -179,6 +184,7 @@ async function prepare(
     return again;
   }
   if (
+    (runtime.extension?.allowContext && !await runtime.extension.allowContext(db, lease, state)) ||
     book.shared.exhausted ||
     state.error ||
     Date.now() - state.startedAt >= budget.durationMs ||
@@ -206,7 +212,7 @@ async function prepare(
           (state.plan.goalVersion !== state.goalVersion ||
             state.plan.stages.some((stage) => stage.status === "pending")))
       ) {
-        const [resolution] = reviewCompletions(state);
+        const [resolution] = runtime.extension?.planning?.completions?.(state) ?? [];
         state.history.push({
           role: "system",
           content: resolution
@@ -243,7 +249,10 @@ async function prepare(
     state.delegatedStep = true;
   } else state.remainingSpend -= book.shared.reservation;
   state.reserved = book.shared.reservation;
-  send({ kind: "generate", request, inputSeq: lease.input_seq, goalVersion: lease.goal_version });
+  const preview = state.pendingPreview;
+  const visible = preview && request.messages.some((message) =>
+    message.role === "tool" && message.toolCallId === preview.toolCallId);
+  send({ kind: "generate", request: visible ? { ...request, previews: [preview] } : request, inputSeq: lease.input_seq, goalVersion: lease.goal_version });
   return { kind: "hold" };
 }
 
@@ -259,7 +268,7 @@ async function checkpoint(
   ) => Promise<Effect>,
 ) {
   return transition(pool, lease, async (db, current) => {
-    const state = runSchema.parse(current.state);
+    const state = (runtime.extension?.history?.checkpoint ?? runSchema).parse(current.state);
     const policy = runtime.limits ?? limits;
     const book = await budgetFor(db, current, policy);
     state.remainingSpend = book.shared.remainingSpend;
@@ -346,6 +355,7 @@ async function perform(pool: Pool, lease: Lease, runtime: Runtime, job: External
   await checkpoint(pool, lease, runtime, async (db, current, state, book) => {
     if (job.kind === "generate") {
       if (decision) {
+        state.pendingPreview = undefined;
         saveDecision(state, current, job.inputSeq, job.goalVersion, decision, Date.now() - started);
         if (!state.journal.at(-1)?.superseded && decision.message.toolCalls.length) {
           await publish(db, current.session_id, current.id, "progress", "Reviewing evidence");

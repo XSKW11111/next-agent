@@ -4,12 +4,12 @@ import { z } from "zod";
 import { it, expect, afterAll, beforeAll, describe } from "vitest";
 import { admit, createSession, events } from "./store";
 import { closeSession } from "./child-directory";
-import { children } from "./children";
-import { documents } from "./documents";
-import { recordedReview } from "./recorded-review";
+import { children } from "../agents/pilot/children";
+import { documents } from "../agents/pilot/documents";
+import { recordedReview } from "../agents/pilot/recorded-review";
 import { runStep, type Runtime } from "./driver";
 import type { ModelDecision } from "./contracts";
-import { runSchema } from "./state";
+import { runSchema } from "../agents/pilot/state";
 
 const schema = "race_" + crypto.randomUUID().replaceAll("-", "");
 const connectionString = process.env.AGENT_TEST_DATABASE_URL;

@@ -2,14 +2,15 @@ import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
 import { z } from "zod";
 import { beforeAll, afterAll, describe, expect, it } from "vitest";
-import { admit, replay, createSession, claim, transition, transaction } from "./store";
-import { children } from "./children";
-import type { ModelRequest } from "./contracts";
-import { context, drainInputs } from "./context";
-import { closeSession } from "./child-directory";
-import { runStep, type Runtime } from "./driver";
+import { admit, replay, createSession, claim, transition, transaction } from "../../harness/store";
+import { children, liveReviewers } from "./children";
+import type { ModelRequest } from "../../harness/contracts";
+import { capabilities, context, drainInputs } from "../../harness/context";
+import { closeSession } from "../../harness/child-directory";
+import { runStep, type Runtime } from "../../harness/driver";
 import { comparisonOrder, documents } from "./documents";
-import { recordedReview, comparePrompt, replacePrompt, summaryPrompt, verifyPrompt } from "./recorded-review";
+import { recordedChildren, recordedReview, comparePrompt, replacePrompt, summaryPrompt, verifyPrompt } from "./recorded-review";
+import { pilotAgent } from "./agent";
 import { applyPlan } from "./plan";
 import { runSchema } from "./state";
 
@@ -88,6 +89,59 @@ describe.skipIf(!connectionString)("session family", () => {
     await pool.query("drop schema " + schema + " cascade");
     await pool.end();
   });
+  it("offers only plan resolution following a premature answer with all evidence in hand", async ({ onTestFinished }) => {
+    const { sessionId, lease } = await start();
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    const state = runSchema.parse({
+      history: [{ role: "user", content: "Review A" }, { role: "system", content: "Answer withheld" }],
+      evidence: { read: ["A#1"] },
+      plan: {
+        goal: "Review", goalVersion: 1, revision: 1,
+        stages: [{ id: "A", document: "A", description: "Review A", criteria: ["time"],
+          dependsOn: [], status: "pending", evidence: [] }],
+      },
+    });
+    const runtime = pilotAgent(async () => { throw Error("Unexpected generation"); });
+    const scope = () => transaction(pool, (db) => capabilities(db, lease, state, runtime));
+    const repair = await scope();
+    expect(repair.tools.map((tool) => tool.name)).toEqual(["update_plan"]);
+    expect(repair.instructions).toContain('"evidence":["read"]');
+    state.history.push({ role: "user", content: "Check something else." });
+    expect((await scope()).tools.map((tool) => tool.name)).toContain("read_document");
+  });
+  it("dispatches a ready reviewer before parent reads without blocking prerequisites", async ({ onTestFinished }) => {
+    const sessionId = crypto.randomUUID();
+    await createSession(pool, sessionId, owner);
+    onTestFinished(async () => {
+      await closeSession(pool, owner, sessionId);
+    });
+    await admit(pool, owner, { sessionId, lane: "next-turn", requestId: crypto.randomUUID(), text: "Delegate first" });
+    const lease = await claim(pool);
+    if (!lease || lease.session_id !== sessionId) throw Error("No comparison");
+    const state = runSchema.parse({});
+    const stages = ["A", "B"].map((id) => ({
+      id, document: id, assignee: id === "B" ? "reviewer" : "parent",
+      description: "Read " + id, criteria: ["source"], dependsOn: [],
+    }));
+    expect(applyPlan(state, { action: "create", goal: "compare", stages })).toHaveProperty("accepted");
+    const scope = () => transaction(pool, (db) => liveReviewers.prepare(db, lease, state));
+    const ready = await scope();
+    expect(ready.tools.map((tool) => tool.name)).toContain("run_agent");
+    expect(ready.tools.map((tool) => tool.name)).not.toContain("read_document");
+    const read = { name: "read_document", id: "read", arguments: JSON.stringify({ document: "A" }) };
+    expect(ready.explainUnavailable?.(read)).toContain("run_agent");
+    const refusal = await transaction(pool, (db) => liveReviewers.intercept(db, lease, state, {
+      operationId: crypto.randomUUID(), status: "pending", call: read,
+    }));
+    expect(refusal?.evidenceRefs).toEqual([]);
+    expect(applyPlan(state, {
+      action: "revise", revision: 1, goal: "compare",
+      stages: stages.map((stage) => stage.id === "B" ? { ...stage, dependsOn: ["A"] } : stage),
+    })).toHaveProperty("accepted");
+    expect((await scope()).tools.map((tool) => tool.name)).toContain("read_document");
+  });
   it("offers only ready review stages until their prerequisites are complete", async () => {
     const { sessionId, lease, state } = await start();
     const first = state.plan?.stages[0];
@@ -122,6 +176,16 @@ describe.skipIf(!connectionString)("session family", () => {
     });
     first.status = "completed";
     expect(await offered()).toMatchObject({ properties: { stageId: { enum: ["dependent"] } } });
+    const dependent = state.plan.stages[1];
+    if (!dependent) throw Error("missing dependent stage");
+    dependent.status = "completed";
+    dependent.citations = ["A#1"];
+    const completed = await scope();
+    expect(completed.instructions).toContain("All stages are complete");
+    expect(completed.instructions).toContain("exact source labels: A §1");
+    expect(completed.instructions).not.toContain("C §1");
+    expect(completed.explainUnavailable?.({ id: "again", name: "send_message", arguments: "{}" }))
+      .toContain("Do not send another review request");
     state.goalVersion++;
     expect((await scope()).tools.map((entry) => entry.name)).not.toContain("read_document");
     await closeSession(pool, owner, sessionId);
@@ -148,6 +212,16 @@ describe.skipIf(!connectionString)("session family", () => {
     const next = await claim(pool);
     if (!next) throw Error("no follow-up");
     const state = runSchema.parse({});
+    state.history.push(
+      { role: "user", content: "Verify B with the reviewer." },
+      { role: "assistant", content: "", toolCalls: [
+        { id: "blocked", name: "read_document", arguments: JSON.stringify({ document: "B" }) },
+      ] },
+      { role: "tool", toolCallId: "blocked", content: JSON.stringify({ error: "Read denied" }) },
+    );
+    const correction = await transaction(pool, (db) => children.prepare(db, next, state));
+    expect(correction.instructions).toContain("use update_plan now");
+    expect(correction.tools).toEqual([]);
     const stage = { id: "check", document: "B", description: "Check B", criteria: ["citation"], dependsOn: [] };
     expect(applyPlan(state, { action: "create", goal: "check", stages: [stage] })).toHaveProperty("accepted");
     const attempt = () => transaction(pool, async (db) => {
@@ -523,7 +597,7 @@ describe.skipIf(!connectionString)("session family", () => {
       action: "complete", revision: 1, stageId: "review", evidence: ["delegate"],
     })).toHaveProperty("accepted", true);
     const finish = (text: string) =>
-      transaction(pool, (db) => children.finish(db, lease, state, { kind: "finish", text }));
+      transaction(pool, (db) => recordedChildren.finish(db, lease, state, { kind: "finish", text }));
     expect(await finish("Reviewed")).toEqual({ kind: "finish", text: "Reviewed (B §1)" });
     expect(await finish("Reviewed B §1")).toEqual({ kind: "finish", text: "Reviewed B §1" });
     const steering = await admit(pool, owner, {
@@ -573,7 +647,7 @@ describe.skipIf(!connectionString)("session family", () => {
         state, { ...documents, extension: children, decide: async () => { throw Error("No decision"); } }),
     );
     expect(state.history.map((entry) => entry.role)).toEqual(["user", "assistant", "tool", "tool", "runtime", "user"]);
-    expect(context(state, { tools: [], instructions: "" })?.messages.map((entry) => entry.role))
+    expect(context(state, { tools: [], instructions: "", history: children.history })?.messages.map((entry) => entry.role))
       .toEqual(["system", "user", "user"]);
     expect(state.evidence).toEqual({});
     const scope = await transaction(pool, (db) => children.prepare(db, { ...lease, goal_version: 2 }, state));
@@ -754,6 +828,13 @@ describe.skipIf(!connectionString)("session family", () => {
         text: verifyPrompt,
       });
       await drain();
+      const verification = await restarted.query(
+        "select text from agent_events where session_id=$1 and kind='completed' order by seq desc limit 1",
+        [sessionId],
+      );
+      expect(verification.rows[0]?.text).toBe(
+        "Verified: C §1. Pilot Cedar delivered in 9 days, cost $510 and required one reviewer.",
+      );
       const returning = parentRequests.find((entry) => entry.messages.at(-1)?.role === "tool" &&
         entry.messages.some((message) => message.role === "tool" && message.toolCallId === "follow-plan"));
       expect(returning?.tools.map((tool) => tool.name)).toContain("send_message");

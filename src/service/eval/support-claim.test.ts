@@ -1,12 +1,14 @@
 import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import type { Decide, ModelRequest, ModelToolCall } from "../harness/contracts";
+import { runSchema } from "../harness/state";
 import { runStep } from "../harness/driver";
 import { admit, createSession, events } from "../harness/store";
 import { supportFixture } from "./support-fixture";
-import { supportRuntime } from "./support-runtime";
-import { contactQuestion, invitation } from "./support-intent";
+import { supportRuntime } from "../agents/support/runtime";
+import { contactQuestion, invitation } from "../agents/support/intent";
 import type { ShortAcceptVariant } from "./grade-case";
 
 const connectionString = process.env.AGENT_TEST_DATABASE_URL;
@@ -48,7 +50,14 @@ async function conversation(decide: Decide, variant: ShortAcceptVariant | "outag
     if (!event) throw Error("No published reply");
     return event.text;
   }
-  return { ask, execute };
+  async function checkpoint() {
+    const { rows } = await pool.query(
+      "select id, state from agent_turns where session_id=$1 order by position desc limit 1",
+      [sessionId],
+    );
+    return z.object({ id: z.uuid(), state: runSchema }).parse(rows[0]);
+  }
+  return { ask, execute, sessionId, checkpoint };
 }
 
 describe.skipIf(!connectionString)("session promotion consent", () => {
@@ -61,6 +70,141 @@ describe.skipIf(!connectionString)("session promotion consent", () => {
   afterAll(async () => {
     await pool.query("drop schema " + schema + " cascade");
     await pool.end();
+  });
+
+  it.each([
+    ["What discounts are available?", "Early Risers is 10% off 08:00-10:00. Would you like to learn how to claim it?", invitation],
+    ["I need a person.", "What is your billing email?", contactQuestion],
+  ])("issues a server-owned question instead of authorizing an ambiguous model request for %s",
+    async (customer, ambiguous, canonical) => {
+      const { ask } = await conversation(async () => reply(ambiguous));
+      expect(await ask(customer)).toBe(canonical);
+    },
+  );
+
+  it("does not expose a private lookup for a handoff or dispatch a forged call after its receipt", async () => {
+    const requests: ModelRequest[] = [];
+    const { ask, execute } = await conversation(async (request) => {
+      requests.push(request);
+      if (requests.length === 1) return handoff();
+      if (requests.length === 2) return reply("", [{
+        id: "private", name: "lookup_order", arguments: JSON.stringify({ email: "person@example.com" }),
+      }]);
+      return reply("Your proposal is pending. Choose Confirm or Cancel.");
+    });
+    expect(await ask("I want a person. Contact me at person@example.com. The shipment needs help."))
+      .toContain("Confirm");
+    for (const request of requests) expect(request.tools.map((tool) => tool.name)).not.toContain("lookup_order");
+    expect(requests[1]?.tools.map((tool) => tool.name)).not.toContain("capture_handoff");
+    expect(execute.mock.calls.map(([name]) => name)).toEqual(["capture_handoff"]);
+  });
+
+  it("scopes mixed order lookups to the requested identity and record, including follow-ups", async () => {
+    const requests: ModelRequest[] = [];
+    const lookup = (email: string, order_number?: string) => ({
+      id: crypto.randomUUID(), name: "lookup_order", arguments: JSON.stringify({ email, order_number }),
+    });
+    const customer = "jane.smith@example.com";
+    const { ask, execute } = await conversation(async (request) => {
+      requests.push(request);
+      const latest = request.messages.at(-1);
+      if (latest?.role === "user" && latest.content.includes("W002"))
+        return reply("", [lookup("other@example.com", "W002"), lookup(customer), lookup(customer, "W003"),
+          lookup(customer, "W002"), ...claim().message.toolCalls]);
+      if (latest?.role === "user") return reply("", [lookup(customer, "W003")]);
+      return reply("Done.");
+    });
+    expect(await ask("Where is order #W002? My email is jane.smith@example.com. Claim Early Risers."))
+      .toContain("EARLY-");
+    expect(requests[1]?.tools.map((tool) => tool.name)).not.toContain("lookup_order");
+    expect(await ask("What about #W003?")).toContain("#W003");
+    expect(execute.mock.calls.map(([name]) => name)).toEqual(["lookup_order", "claim_early_risers", "lookup_order"]);
+    expect(execute.mock.calls[0]?.[1]).toEqual({ email: customer, order_number: "W002" });
+  });
+
+  it("requires a new idempotent check when the model repeats a previous turn's code", async () => {
+    const requests: ModelRequest[] = [];
+    let first = "";
+    const { ask, execute } = await conversation(async (request) => {
+      requests.push(request);
+      const last = request.messages.at(-1);
+      if (last?.role === "tool") {
+        const { code } = z.object({ code: z.string() }).parse(JSON.parse(last.content));
+        return reply("Use " + code + " for 10% off. The local claim window is 08:00-10:00.");
+      }
+      if (last?.role === "user" && first) return reply(first);
+      return claim();
+    });
+    first = await ask("Claim Early Risers.");
+    expect(await ask("Claim Early Risers again.")).toBe(first);
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(requests).toHaveLength(5);
+    expect(requests[2]?.messages.some((message) => message.role === "tool")).toBe(false);
+    expect(requests[2]?.messages).toContainEqual({ role: "assistant", content: first, toolCalls: [] });
+    expect(requests[2]?.messages[0]?.content).toContain("this turn");
+    expect(requests[2]?.messages[0]?.content).toContain("reuses");
+    expect(requests[3]?.messages.at(-1)?.content).toMatch(/previous turn.*claim_early_risers/i);
+    expect(requests[3]?.tools.map((tool) => tool.name)).toContain("claim_early_risers");
+    expect(requests[3]?.requiredTool).toBeUndefined();
+  });
+
+  it("fails closed when correction produces the same unverified draft without progress", async () => {
+    const decide = vi.fn(async () => reply("Your code is EARLY-OLD12345."));
+    const { ask, execute, checkpoint } = await conversation(decide);
+    await expect(ask("Claim Early Risers.")).rejects.toThrow("No published reply");
+    const { state } = await checkpoint();
+    expect(state.failed).toBe(true);
+    expect(decide).toHaveBeenCalledTimes(2);
+    expect(execute).not.toHaveBeenCalled();
+    expect(state.history.at(-1)?.content).not.toContain("EARLY-OLD12345");
+  });
+
+  it("persists one scoped invitation independently of the model's wording", async () => {
+    const offer = "Save 10% with Early Risers from 08:00-10:00 local time. Shall I claim it for you?";
+    const { ask, execute, sessionId, checkpoint } = await conversation(async ({ messages }) => {
+      const last = messages.at(-1);
+      if (last?.content === "yes") return claim();
+      if (last?.role === "user") return reply(offer);
+      return reply("No claim.");
+    });
+    expect(await ask("What discounts are available?")).toBe(offer);
+    const { id, state } = await checkpoint();
+    expect(state.pendingAction).toEqual({
+      kind: "support.claim_early_risers", id: expect.any(String), originTurnId: id, sessionId, goalVersion: 1,
+    });
+    expect(state.publication).toEqual({ kind: "accepted", reason: "validated" });
+    expect(await ask("yes")).toContain("EARLY-");
+    const claimed = await checkpoint();
+    expect(claimed.state.pendingAction).toBeUndefined();
+    expect(claimed.state.publication).toEqual({ kind: "fallback", reason: "unverified_receipt" });
+    await ask("yes");
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not treat an assistant question in an old checkpoint as a pending action", async () => {
+    const { ask, execute, sessionId } = await conversation(async ({ messages }) => {
+      if (messages.at(-1)?.content === "yes") return claim();
+      return reply(invitation);
+    });
+    await ask("What discounts are available?");
+    await pool.query("update agent_turns set state=state-'pendingAction' where session_id=$1", [sessionId]);
+    await ask("yes");
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("binds the next email to a single server-issued contact question", async () => {
+    const question = "What email should the representative use?";
+    const { ask, execute, checkpoint } = await conversation(async ({ messages }) => {
+      const last = messages.at(-1);
+      if (last?.content === "I need a person.") return reply(question);
+      if (last?.role === "user") return handoff();
+      return reply("Your proposal is pending. Please choose Confirm or Cancel.");
+    });
+    expect(await ask("I need a person.")).toBe(question);
+    expect((await checkpoint()).state.pendingAction?.kind).toBe("support.handoff_contact");
+    expect(await ask("person@example.com")).toBe("Your proposal is pending. Please choose Confirm or Cancel.");
+    await ask("person@example.com");
+    expect(execute).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -97,6 +241,8 @@ describe.skipIf(!connectionString)("session promotion consent", () => {
     ["Claim Early Risers. Actually, no.", false],
     ["Claim Early Risers. Nevermind.", false],
     ["Claim Early Risers?", false],
+    ["Claim Early Risers. I revoke my consent.", false],
+    ["Claim Early Risers. On second thought, leave it.", false],
     ["No thanks", false],
     ["yes, but don't claim anything", false],
     ["How do I claim Early Risers?", false],
@@ -117,9 +263,10 @@ describe.skipIf(!connectionString)("session promotion consent", () => {
 
   it("consumes consent once even for duplicate calls in a batch and a later retry", async () => {
     let decisions = 0;
-    const { ask, execute } = await conversation(async () => {
+    const { ask, execute } = await conversation(async ({ tools }) => {
       if (++decisions === 1) return reply("", [...claim().message.toolCalls, ...claim().message.toolCalls]);
       if (decisions === 2) return claim();
+      expect(tools).toEqual([]);
       return reply("The claim failed.");
     });
     expect(await ask("Please claim Early Risers.")).toMatch(/^Your Early Risers code is EARLY-/);
@@ -219,6 +366,14 @@ describe.skipIf(!connectionString)("session promotion consent", () => {
     "I want a person. Actually, no. My email is buyer@example.com.",
     "That person wrote to buyer@example.com.",
     "A person wrote to buyer@example.com.",
+    "I want a person. Please cancel. buyer@example.com",
+    "I need a person. Never contact me. buyer@example.com",
+    "I want a person. I withdraw my request. Contact me at buyer@example.com.",
+    "I want a person. On second thought, leave it. buyer@example.com",
+    "My email is buyer@example.com. I want a person, but not anymore.",
+    "My email is buyer@example.com. I want a person to help me, actually no.",
+    "I need a human translation. buyer@example.com",
+    "I need a person if the order fails. My email is buyer@example.com.",
   ])("does not propose an unsolicited handoff for %s", async (text) => {
     const { ask, execute } = await conversation(async ({ messages }) =>
       messages.at(-1)?.role === "user" ? handoff("buyer@example.com") : reply("I submitted the handoff."),
@@ -261,7 +416,7 @@ describe.skipIf(!connectionString)("session promotion consent", () => {
     await ask(answer);
     expect(execute).not.toHaveBeenCalled();
     expect(first).not.toBe(draft);
-    expect(requests[1]?.tools.map((tool) => tool.name)).toEqual(["lookup_order", "search_products", "update_plan"]);
+    expect(requests[1]?.tools.map((tool) => tool.name)).toEqual(["search_products", "update_plan"]);
   });
 
   it.each([

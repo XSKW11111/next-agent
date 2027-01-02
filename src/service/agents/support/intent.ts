@@ -1,5 +1,9 @@
 import { z } from "zod";
-import type { RunState } from "../harness/state";
+import type { RunState } from "../../harness/state";
+import type { Lease } from "../../harness/store";
+
+export const pendingClaim = "support.claim_early_risers";
+export const pendingContact = "support.handoff_contact";
 
 export const invitation =
   "Early Risers gives you 10% off from 08:00-10:00 local time. Would you like me to claim it for you?";
@@ -30,31 +34,45 @@ function requestsPerson(sentence: string) {
   const subject = command
     .replace(/^(?:i (?:want|need|would like)|i'd like) (?:to )?/i, "")
     .replace(/^(?:(?:speak|talk) (?:to|with)|connect me (?:to|with)|contact|request) /i, "");
-  return subject !== command && /^(?:an? )?(?:real )?(?:person|human|representative|agent|handoff)\b/i.test(subject);
+  const person = /^(?:an? )?(?:real )?(?:person|human|representative|agent|handoff)\b/i;
+  if (subject === command || !person.test(subject)) return false;
+  const qualifier = subject.replace(person, "").replace(/[.!?]+$/, "").trim();
+  return !qualifier || /^(?:please|to help me(?: \w+ my \w+)?|(?:about|with|for) (?:my|the) \w+)$/i.test(qualifier);
+}
+
+// A direct request grants only the action named by the customer. Unrecognized
+// additional instructions require clarification, even after a valid request.
+function explicitRequest(text: string, action: (sentence: string) => boolean) {
+  const sentences = text.split(/(?<=[.!?]) /);
+  const details = /^(?:(?:contact me at|my email is)(?: [^\s@]+@[^\s@]+)?|I have no code|(?:the reason is )?(?:my|the) (?:shipment|order) needs (?:help|a person))?[ .!]*$/i;
+  const inquiry = /^(?:where|which|what) [^.!?]+\?$/i;
+  return sentences.some(action) && sentences.every((part) =>
+    action(part) || details.test(part) || inquiry.test(part),
+  );
 }
 
 function handoffIntent(
   request: string,
   addresses: readonly string[],
-  previous: string | undefined,
+  pendingKind: string | undefined,
   cancelled: boolean,
 ) {
   if (cancelled) return;
-  const pending = previous === contactQuestion && /^(?:contact me at|my email is|use)?[ .!]*$/i.test(request);
-  if (!pending && !request.split(/(?<=[.!?]) /).some(requestsPerson)) return;
+  const pending = pendingKind === pendingContact && /^(?:contact me at|my email is|use)?[ .!]*$/i.test(request);
+  if (!pending && !explicitRequest(request, requestsPerson)) return;
   const contact = addresses.length === 1 && contactEmail.safeParse(addresses[0]).data;
   return contact ? { kind: "requested", contact } as const : { kind: "needs-contact" } as const;
 }
 
-function promotionIntent(user: string, previous: string | undefined, cancelled: boolean) {
-  if (!cancelled && user.split(/(?<=[.!?]) /).some(directClaim)) return "request";
-  if (previous === invitation && assent.test(user)) return "accept";
+function promotionIntent(user: string, pendingKind: string | undefined, cancelled: boolean) {
+  if (!cancelled && explicitRequest(user, directClaim)) return "request";
+  if (pendingKind === pendingClaim && assent.test(user)) return "accept";
   if (generalInquiry(user)) return "explain";
-  if (cancelled && (previous === invitation || /\bearly risers\b/i.test(user))) return "decline";
+  if (cancelled && (pendingKind === pendingClaim || /\bearly risers\b/i.test(user))) return "decline";
   return "none";
 }
 
-export function supportIntent(state: RunState) {
+export function supportIntent(state: RunState, lease: Pick<Lease, "id" | "session_id" | "root_id">) {
   const inputs = state.history.slice(state.turnStart).filter((message) => message.role === "user");
   const user = inputs.at(-1)?.content.trim().replace(/\s+/g, " ") ?? "";
   const addresses: string[] = [];
@@ -66,20 +84,23 @@ export function supportIntent(state: RunState) {
     return word.slice(address.length);
   }).join(" ").trim();
   const cancelled =
-    /\b(?:never ?mind|don['’]t|do not|hold off|not now|stop|wait)\b/i.test(prose) ||
-    /(?:^|[.,!?;]\s*)(?:actually[, ]+)?(?:no(?: thanks)?|cancel(?: it| that)?)(?:[.,!?;]|$)/i.test(prose);
+    /\b(?:withdraw|revoke|changed my mind|forget (?:it|that)|disregard|never|nevermind|don['’]t|do not|not to|if|unless|hold off|not now|stop|wait)\b/i.test(prose) ||
+    /(?:^|[.,!?;]\s*)(?:actually[, ]+)?(?:please )?(?:no(?: thanks)?|cancel(?: it| that)?)(?:[.,!?;]|$)/i.test(prose);
   const cancelClaim = cancelled || /\bcancel (?:the |my )?(?:claim|discount|promotion)\b/i.test(prose);
   const cancelHandoff = cancelled || /\bcancel (?:the |my )?(?:handoff|case|request)\b/i.test(prose);
-  // Only the immediately preceding published question can give a short reply meaning.
-  const last = state.history[state.turnStart - 1];
-  const previous =
-    inputs.length === 1 && last?.role === "assistant" && !last.toolCalls.length && !state.previousTurnFailed
-      ? last.content
+  // The driver binds this grant to the immediately preceding successful turn.
+  // Neither the prior conversation text nor a tool argument is an authority.
+  const action = state.pendingAction;
+  const pendingKind =
+    inputs.length === 1 && !state.previousTurnFailed && state.goalStart === undefined &&
+    action && action.sessionId === lease.session_id && lease.root_id === lease.session_id &&
+    action.originTurnId !== lease.id
+      ? action.kind
       : undefined;
   return {
     user,
-    promotion: promotionIntent(user, previous, cancelClaim),
-    handoff: handoffIntent(prose, addresses, previous, cancelHandoff),
+    promotion: promotionIntent(user, pendingKind, cancelClaim),
+    handoff: handoffIntent(prose, addresses, pendingKind, cancelHandoff),
   } as const;
 }
 

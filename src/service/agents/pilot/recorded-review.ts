@@ -1,7 +1,31 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-import { handoffReceipt } from "../../domain/approval";
-import type { ModelDecision, ModelRequest } from "./contracts";
-import { parseArguments, documentId, readDocument } from "./documents";
+import { handoffReceipt } from "../../../domain/approval";
+import type { ModelDecision, ModelRequest } from "../../harness/contracts";
+import type { Extension, Runtime } from "../../harness/extension";
+import { withApprovals } from "./approvals";
+import { children } from "./children";
+import { citedRecords } from "./plan";
+import { documents, comparisonSummary, parseArguments, documentId, readDocument } from "./documents";
+
+// The scripted walkthrough has fixed presentation requirements. Live chat
+// shares the same work lifecycle but publishes the model's own answer.
+export const recordedChildren: Extension = {
+  ...children,
+  async finish(db, lease, state, effect) {
+    const outcome = await children.finish(db, lease, state, effect);
+    if (outcome.kind !== "finish" || lease.root_id !== lease.session_id) return outcome;
+    if (!state.plan) return { kind: "finish", text: comparisonSummary(state, outcome.text) };
+    const references = citedRecords(state);
+    const missing = documentId.options
+      .filter((id) => references.has(id + "#1"))
+      .map((id) => id + " §1")
+      .filter((citation) => !outcome.text.includes(citation));
+    return missing.length
+      ? { kind: "finish", text: outcome.text + " (" + missing.join(", ") + ")" }
+      : outcome;
+  },
+};
 
 export const handoffPrompt = "Simulate a support handoff for DEMO-1 with a USD 12 refund.";
 export const comparePrompt =
@@ -110,6 +134,7 @@ export function recordedReview({ messages: all, turnStart = 1 }: ModelRequest): 
   }
   const followUp = users.some((input) => input.content === verifyPrompt);
   if (followUp) {
+    if (receipt(messages, "recheck")) return resolve(messages, "recheck", "C", 1);
     const comparison = [...priorMessages].reverse().find(
       (message) => message.role === "user" && message.content === comparePrompt,
     );
@@ -122,13 +147,11 @@ export function recordedReview({ messages: all, turnStart = 1 }: ModelRequest): 
         goal: verifyPrompt,
         stages: [stage("C")],
       });
-    if (!receipt(messages, "recheck"))
-      return action("recheck", "send_message", {
-        childId: prior.childId,
-        stageId: "C",
-        message: "Check the citation again.",
-      });
-    return resolve(messages, "recheck", "C", 1);
+    return action("recheck", "send_message", {
+      childId: prior.childId,
+      stageId: "C",
+      message: "Check the citation again.",
+    });
   }
   if (!users.some((input) => input.content === comparePrompt)) return undefined;
   const other = users.some((input) => input.content === replacePrompt) ? "C" : "B";
@@ -199,4 +222,33 @@ function resolve(
   }
   if (id === "recheck") return answer("Verified: " + result.summary);
   return answer(readDocument("A").text + " " + result.summary);
+}
+
+async function recorded(request: ModelRequest, latency: number): Promise<ModelDecision> {
+  const { messages, signal } = request;
+  await delay(latency, undefined, { signal });
+  const review = recordedReview(request);
+  if (review) return review;
+  const prompt = messages.filter((message) => message.role === "user").at(-1);
+  if (!prompt) throw Error("Missing recorded input");
+  if (messages.at(-1)?.role === "user") {
+    return {
+      message: {
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          { id: crypto.randomUUID(), name: "read_document", arguments: JSON.stringify({ document: "A" }) },
+        ],
+      },
+    };
+  }
+  return { message: { role: "assistant", content: "Recorded answer: " + prompt.content, toolCalls: [] } };
+}
+
+export function recordedAgent(latency: number): Runtime {
+  return {
+    ...documents,
+    extension: withApprovals(recordedChildren),
+    decide: (request) => recorded(request, latency),
+  };
 }

@@ -35,11 +35,13 @@ export type ModelTool = {
 };
 
 export type ModelRequest = {
+  readonly previews?: readonly { toolCallId: string; data: string }[];
   readonly turnStart?: number;
   readonly messages: readonly ModelMessage[];
   readonly tools: readonly ModelTool[];
   readonly signal?: AbortSignal;
   readonly requiredTool?: string;
+  readonly continuation?: string;
 };
 
 export type ModelDecision = {

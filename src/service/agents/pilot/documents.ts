@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { Runtime, Observation } from "./extension";
+import type { Runtime, Observation } from "../../harness/extension";
 import type { RunState } from "./state";
 
 export const documentId = z.enum(["A", "B", "C"]);
@@ -15,7 +15,11 @@ export function sourceFacts(references: ReadonlySet<string>) {
 
 // Only a standalone summary of the preceding comparison has a fixed set
 // of facts. Leave additional requests and formatting choices to the model.
-export function comparisonSummary(state: RunState, draft: string) {
+export function comparisonSummary(
+  state: Pick<RunState, "previousComparison" | "previousCitations" | "previousTurnFailed" | "plan" |
+    "toolCount" | "goalStart" | "history" | "turnStart">,
+  draft: string,
+) {
   if (!state.previousComparison || state.previousTurnFailed || state.plan || state.toolCount ||
       state.goalStart !== undefined || state.history.length !== state.turnStart + 1) return draft;
   const request = state.history[state.turnStart];
